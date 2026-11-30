@@ -4,18 +4,61 @@ All notable changes to this project are documented in this file.
 
 ## 1.0.0 - 2025-09-11
 
+First public release of the moon-phase calendar for ManiaPlanet 4 / Openplanet.
+
+### Added
+
 - Initial public release.
+
+---
 
 ## 1.1.0 - 2026-02-22
 
-- UI: Standardized button sizing and unified navigation/day button heights for consistent scaling.
-- UI: Enforced minimum window width so date controls cannot be collapsed.
-- UI: Added footer for status updates and improved notification styling/indentation.
-- Build: `tools/build-op.ps1` now creates `.op` in the plugin root (parent of `tools`) and writes a timestamped fallback if the versioned file is locked.
-- Fetch: Improved data fetching (fewer errors, better efficiency).
-- Fetch: Added auto-refresh functionality and track last date change timestamp.
-- Cleanup: Removed ManiaCalendar integration and related settings (stability/compatibility).
-- Misc: Minor notification indentation/style fixes and other small refactors.
-- Refactor: Refactor auto-refresh logic; reduce debounce time to 2s and improve responsiveness with dynamic button sizing.
+Interface polish and more resilient moon-phase data fetching.
+
+### Changed
+
+- Standardised button sizing and unified navigation/day button heights for consistent scaling.
+- Enforced a minimum window width so date controls cannot be collapsed.
+- Added a footer for status updates and improved notification styling/indentation.
+- Improved data fetching with fewer errors and better efficiency.
+- Added auto-refresh and tracking of the last date change timestamp.
+- Reduced fetch debounce to 2s and made responsiveness and dynamic button sizing more reliable.
+
+### Fixed
+
+- Removed ManiaCalendar integration and related settings for stability and compatibility.
+- Minor notification indentation/style fixes and other small refactors.
+
+### Build
+
+- `tools/build-op.ps1` now creates `.op` in the plugin root (parent of `tools`) and writes a timestamped fallback if the versioned file is locked.
+
+---
+
+## 1.2.0 - 2026-11-30
+
+Moon phases now come from NASA's official phase table (2001-2100) as the preferred exact-UT source, with NASA JPL Horizons for far-future months and a deterministic local calculation as the last resort. The verified December 2026 phase cache remains authoritative.
+
+### Changed
+
+- Added a named colour palette with colour pickers for buttons and all five moon phases.
+- Three themes in one dropdown: Classic (default), GoalAdvent and Galaxy. Galaxy transparency is configurable with two Galaxy-only settings and has no separate toggle.
+- Calendar tiles keep their phase colour in every state. Today gets a thin white outline and number; a plain selection gets a dim outline. The footer status animates during long fetches.
+- Notifications now include the next month's phases, so startup and month-end notifications work.
+- Per-phase sounds are editable settings and can also be dropped into `assets/sounds/` as WAV files with a generic fallback.
+- `Show data source` now defaults to off.
+- Galaxy uses the configured button colour (#898989FF) for base, hover and active states with frosted alpha; GoalAdvent keeps its original dark palette.
+
+### Fixed
+
+- AngelScript handle rebinding now uses `@`, removing repeated runtime null-pointer exceptions that a clean compile had hidden.
+- The `.op` build script now produces a valid archive on current PowerShell and excludes large screenshot assets.
+- Removed the default blue table borders from the calendar grid; day buttons carry their own outlines.
+
+### Docs
+
+- Added `AGENTS.md` and `assets/sounds/README.txt`.
+- Updated the README with a 1.2.0 screenshot.
 
 ---

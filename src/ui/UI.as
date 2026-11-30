@@ -28,6 +28,96 @@ void RenderMenuMain() {
 }
 
 /*
+ * Theme helpers. The GoalAdvent theme uses the same dark shell and light text
+ * as the main dashboard; moon-phase colours stay exactly as they are.
+ */
+bool GalaxyTheme() {
+    return S_Theme == ETheme::Galaxy;
+}
+
+bool ClassicTheme() {
+    return S_Theme == ETheme::Classic;
+}
+
+bool GoalTheme() {
+    return !ClassicTheme() && !GalaxyTheme();
+}
+
+float ButtonAlpha() {
+    float a = S_ButtonOpacity;
+    if (a < 0.05f) a = 0.05f;
+    if (a > 0.60f) a = 0.60f;
+    return a;
+}
+
+float GlassAlpha() {
+    float a = S_GlassOpacity;
+    if (a < 0.15f) a = 0.15f;
+    if (a > 0.80f) a = 0.80f;
+    return a;
+}
+
+// GoalAdvent keeps its original dark card palette regardless of the button
+// colour setting - that setting is dedicated to the Galaxy glass look.
+vec4 GoalBase()    { return vec4(0.11, 0.11, 0.14, 1.0); }
+vec4 GoalHover()   { return vec4(0.17, 0.17, 0.21, 1.0); }
+vec4 GoalActive()  { return vec4(0.21, 0.21, 0.26, 1.0); }
+
+vec4 ButtonBase() {
+    if (GoalTheme()) return GoalBase();
+    vec4 c = S_ButtonColour;
+    if (GalaxyTheme()) c.w = ButtonAlpha();
+    return c;
+}
+
+vec4 ButtonHover() {
+    if (GoalTheme()) return GoalHover();
+    if (GalaxyTheme()) {
+        // Galaxy reuses the configured button colour for hover and active,
+        // keeping only the frosted alpha instead of the separate palette.
+        vec4 c = S_ButtonColour;
+        c.w = ButtonAlpha() + 0.06f;
+        return c;
+    }
+    return S_ButtonHoverColour;
+}
+
+vec4 ButtonActive() {
+    if (GoalTheme()) return GoalActive();
+    if (GalaxyTheme()) {
+        vec4 c = S_ButtonColour;
+        c.w = ButtonAlpha() + 0.10f;
+        return c;
+    }
+    return S_ButtonActiveColour;
+}
+
+vec4 ButtonText() {
+    return S_ButtonTextColour;
+}
+
+// Cycling dots make a long fetch visibly alive instead of looking frozen.
+string AnimatedStatus(const string &in base) {
+    int step = int((Time::Now / 350) % 4);
+    string dots;
+    for (int i = 0; i < step; i++) dots += ".";
+    while (dots.Length < 3) dots += " ";
+    return base + dots;
+}
+
+bool ThemedButton(const string &in label, vec2 size) {
+    // Classic uses the stock Openplanet colours - push nothing.
+    if (ClassicTheme()) return UI::Button(label, size);
+    UI::PushStyleColor(UI::Col::Button, ButtonBase());
+    UI::PushStyleColor(UI::Col::ButtonHovered, ButtonHover());
+    UI::PushStyleColor(UI::Col::ButtonActive, ButtonActive());
+    UI::PushStyleColor(UI::Col::Text, ButtonText());
+    bool clicked = UI::Button(label, size);
+    UI::PopStyleColor(4);
+    return clicked;
+}
+
+/*
  * Main rendering router, called every frame to draw the plugin's UI.
  * It decides which windows to render based on the current UI state.
  */
@@ -81,13 +171,13 @@ void RenderCalendarHeader() {
 
         // 1. Year and Month backward
         UI::TableSetColumnIndex(0);
-        if (UI::Button("<<", vec2(-1, btnH))) {
+        if (ThemedButton("<<", vec2(-1, btnH))) {
             g_UIState.CalYear--;
             dateChanged = true;
         }
 
         UI::TableSetColumnIndex(1);
-        if (UI::Button("<", vec2(-1, btnH))) {
+        if (ThemedButton("<", vec2(-1, btnH))) {
             g_UIState.CalMonth--;
             if (g_UIState.CalMonth < 1) {
                 g_UIState.CalMonth = 12;
@@ -96,15 +186,21 @@ void RenderCalendarHeader() {
             dateChanged = true;
         }
 
-        // 2. Month Year display
+        // 2. Month Year display. Clicking jumps back to today's month.
         UI::TableSetColumnIndex(2);
-        UI::BeginDisabled();
-        UI::Button(UIHelpers::GetMonthName(g_UIState.CalMonth) + " " + tostring(g_UIState.CalYear), vec2(-1, btnH));
-        UI::EndDisabled();
+        if (ThemedButton(UIHelpers::GetMonthName(g_UIState.CalMonth) + " " + tostring(g_UIState.CalYear), vec2(-1, btnH))) {
+            Time::Info tm = Time::Parse(Time::Stamp);
+            g_UIState.CalYear = tm.Year;
+            g_UIState.CalMonth = tm.Month;
+            g_UIState.SelectedDay = tm.Day;
+            g_UIState.LastDateChangeMs = Time::Now;
+            dateChanged = true;
+        }
+        UI::SetItemTooltip("Jump to today's month.");
 
         // 3. Month and Year forward
         UI::TableSetColumnIndex(3);
-        if (UI::Button(">", vec2(-1, btnH))) {
+        if (ThemedButton(">", vec2(-1, btnH))) {
             g_UIState.CalMonth++;
             if (g_UIState.CalMonth > 12) {
                 g_UIState.CalMonth = 1;
@@ -115,7 +211,7 @@ void RenderCalendarHeader() {
 
         // 4. Year forward
         UI::TableSetColumnIndex(4);
-        if (UI::Button(">>", vec2(-1, btnH))) {
+        if (ThemedButton(">>", vec2(-1, btnH))) {
             g_UIState.CalYear++;
             dateChanged = true;
         }
@@ -133,7 +229,9 @@ void RenderCalendarHeader() {
  * Renders the main grid of days for the currently selected month.
  */
 void RenderCalendarGrid() {
-    if (!UI::BeginTable("CalendarGrid", 7, UI::TableFlags::BordersInnerV)) return;
+    // No table borders: the default ImGui/GoalAdvent table border colour is a
+    // bright blue stripe in this build. Day buttons carry their own outlines.
+    if (!UI::BeginTable("CalendarGrid", 7, UI::TableFlags::None)) return;
 
     auto  fp      = UI::GetStyleVarVec2(UI::StyleVar::FramePadding);
     float btnH    = UI::GetTextLineHeight() + fp.y * 2.0f;
@@ -148,7 +246,11 @@ void RenderCalendarGrid() {
 
     int daysInMonth    = UIHelpers::GetDaysInMonth(g_UIState.CalYear, g_UIState.CalMonth);
     int firstDayOfWeek = UIHelpers::GetDayOfWeek(g_UIState.CalYear, g_UIState.CalMonth, 1);
-    
+
+    // Keep a live "today" marker even when the user browses other months, so
+    // opening the calendar always shows which day is the current one.
+    Time::Info today = Time::Parse(Time::Stamp);
+
     int dayCounter = 1;
     for (int row = 0; row < 6; row++) {
         if (dayCounter > daysInMonth) break; // Stop if we've rendered all days
@@ -166,31 +268,66 @@ void RenderCalendarGrid() {
             string dayKey         = tostring(dayCounter);
             bool   hasEvent       = g_MonthEventCache.Exists(dayKey);
             bool   isSelected     = (dayCounter == g_UIState.SelectedDay);
-            bool   colorWasPushed = false;
-            if (isSelected) {
-                // Highlight the selected day
-                UI::PushStyleColor(UI::Col::Button, vec4(0.26, 0.59, 0.98, 1.0));
-                colorWasPushed = true;
-            } else if (hasEvent) {
-                // Highlight days with events using the event's color
-                array<EventItem@>@ dayList = cast<array<EventItem@>@>(g_MonthEventCache[dayKey]);
-                if (dayList !is null && dayList.Length > 0) {
-                    // Use the color of the first event; future: blend, badges, etc.
-                    UI::PushStyleColor(UI::Col::Button, Moon::PhaseColorForTitleLower(dayList[0].title));
-                    colorWasPushed = true;
-                }
+            bool   isToday        = (today.Year == g_UIState.CalYear &&
+                                     today.Month == g_UIState.CalMonth &&
+                                     today.Day == dayCounter);
+            array<EventItem@>@ dayList = null;
+            if (hasEvent) {
+                @dayList = cast<array<EventItem@>@>(g_MonthEventCache[dayKey]);
             }
-            
+            bool   hasPhase       = (dayList !is null && dayList.Length > 0);
+            vec4   labelColour    = isToday ? vec4(1.0, 1.0, 1.0, 1.0) : ButtonText();
+            int    colorPushes    = 0;
+
+            // The phase colour always wins for the button background. A dark
+            // New Moon tile must stay recognisable even when the day is also
+            // selected or is today; selection/today use a border instead.
+            if (hasPhase) {
+                vec4 phase = Moon::PhaseColorForTitleLower(dayList[0].title);
+                UI::PushStyleColor(UI::Col::Button, phase);
+                UI::PushStyleColor(UI::Col::ButtonHovered,
+                                   vec4(phase.x + 0.10, phase.y + 0.10, phase.z + 0.10, phase.w));
+                UI::PushStyleColor(UI::Col::ButtonActive, phase);
+                UI::PushStyleColor(UI::Col::Text, labelColour);
+                colorPushes = 4;
+            } else if (!ClassicTheme()) {
+                UI::PushStyleColor(UI::Col::Button, isSelected ? ButtonActive() : ButtonBase());
+                UI::PushStyleColor(UI::Col::ButtonHovered, ButtonHover());
+                UI::PushStyleColor(UI::Col::ButtonActive, ButtonActive());
+                UI::PushStyleColor(UI::Col::Text, labelColour);
+                colorPushes = 4;
+            } else if (isToday) {
+                UI::PushStyleColor(UI::Col::Text, labelColour);
+                colorPushes = 1;
+            }
+
+            // Today gets a thin white outline; a plain selection stays dim.
+            vec4 borderColor = isToday
+                ? vec4(1.0, 1.0, 1.0, 1.0)
+                : (isSelected ? vec4(0.55, 0.55, 0.60, 0.80) : vec4(0.0, 0.0, 0.0, 0.0));
+            UI::PushStyleColor(UI::Col::Border, borderColor);
+            UI::PushStyleVar(UI::StyleVar::FrameBorderSize,
+                             isToday ? 1.0f : (isSelected ? 1.0f : 0.0f));
+            colorPushes++;
+
             // Render the day button
-            if (UI::Button(dayKey, vec2(-1, dayBtnH))) { 
-                g_UIState.SelectedDay = dayCounter; 
+            if (UI::Button(dayKey, vec2(-1, dayBtnH))) {
+                g_UIState.SelectedDay = dayCounter;
             }
-            
-            // Pop the custom color only if it was pushed to maintain style stack integrity.
-            if (colorWasPushed) {
-                UI::PopStyleColor();
+
+            string tip = isToday ? "Today" : "";
+            if (hasPhase) {
+                if (tip.Length > 0) tip += " - ";
+                tip += dayList[0].title;
             }
-            
+            if (tip.Length > 0) UI::SetItemTooltip(tip);
+
+            // Pop exactly the style changes pushed above to keep stacks balanced.
+            UI::PopStyleVar(1);
+            if (colorPushes > 0) {
+                UI::PopStyleColor(colorPushes);
+            }
+
             dayCounter++;
         }
     }
@@ -208,11 +345,16 @@ void RenderCalendarFooter() {
     bool isDataOutdated = (g_UIState.CalYear != g_LastFetchedYear || g_UIState.CalMonth != g_LastFetchedMonth);
     
     if (g_IsLoading) {
-        UI::Text(Icons::Refresh + " Updating...");
+        string label = g_Events.IsEmpty() ? "Updating" : "Refreshing";
+        UI::Text(Icons::Refresh + " " + AnimatedStatus(label));
     } else if (isDataOutdated) {
         UI::TextDisabled(Icons::ClockO + " Pending Sync...");
     } else {
         UI::TextDisabled(Icons::Check + " Up to date");
+    }
+    if (S_ShowDataSource) {
+        UI::SameLine(0, 10);
+        UI::TextDisabled("Source: " + g_DataSource);
     }
 }
 
@@ -257,7 +399,7 @@ void RenderAboutSupportContent() {
         UI::TableSetColumnIndex(1);
         UI::PushStyleColor(UI::Col::Button, vec4(0.0, 0.439, 0.729, 1.0));
         UI::PushStyleColor(UI::Col::ButtonHovered, vec4(0.0, 0.357, 0.608, 1.0));
-        if (UI::Button("Open##Donate", vec2(-1, btnH))) {
+        if (ThemedButton("Open##Donate", vec2(-1, btnH))) {
             if (S_SupportDonateUrl.Length > 0) OpenBrowserURL(S_SupportDonateUrl);
             else UI::ShowNotification("Event Calendar", "No donation link available!", vec4(0.8, 0.4, 0.4, 1.0), 3000);
         }
@@ -316,7 +458,7 @@ void RenderAboutSupportContent() {
         UI::TableSetColumnIndex(1);
         UI::PushStyleColor(UI::Col::Button, vec4(0.345, 0.396, 0.949, 1.0));
         UI::PushStyleColor(UI::Col::ButtonHovered, vec4(0.267, 0.318, 0.871, 1.0));
-        if (UI::Button("Open##Discord", vec2(-1, btnH))) {
+        if (ThemedButton("Open##Discord", vec2(-1, btnH))) {
             if (S_SupportDiscordUrl.Length > 0) OpenBrowserURL(S_SupportDiscordUrl);
             else UI::ShowNotification("Event Calendar", "No Discord link available!", vec4(0.8, 0.4, 0.4, 1.0), 3000);
         }
@@ -370,12 +512,15 @@ void RenderAboutSupportContent() {
  */
 void RenderCalendarWindow() {
     const string calendarPopupId = "Moon Phase Calendar";
+    bool customMode = S_UIScale == EUiScale::Custom;
 
     if (S_BlockOutsideCalendarBg) {
         vec2 winSize; float fontScale; bool applyAlways;
         ComputeWindowSize(580, 450, winSize, fontScale, applyAlways);
-        bool lockCustom = (S_UIScale == EUiScale::Custom) && S_LockWindowToSettings;
-        UI::SetNextWindowSize(int(winSize.x), int(winSize.y), lockCustom ? UI::Cond::Always : UI::Cond::FirstUseEver);
+        UI::SetNextWindowSize(int(winSize.x), int(winSize.y), customMode ? UI::Cond::Always : UI::Cond::FirstUseEver);
+        if (customMode) {
+            UI::SetNextWindowPos(int(S_PosX), int(S_PosY), UI::Cond::Always);
+        }
         UI::OpenPopup(calendarPopupId);
 
         if (UI::BeginPopupModal(calendarPopupId, g_UIState.ShowCalendarWindow, UI::WindowFlags::NoSavedSettings)) {
@@ -427,13 +572,29 @@ void RenderCalendarWindow() {
 
     vec2 winSize; float fontScale; bool applyAlways;
     ComputeWindowSize(580, 450, winSize, fontScale, applyAlways);
-    bool lockCustom = (S_UIScale == EUiScale::Custom) && S_LockWindowToSettings;
-    if (lockCustom) {
+    if (customMode) {
         UI::SetNextWindowPos(int(S_PosX), int(S_PosY), UI::Cond::Always);
     }
-    // Lock ON -> size follows settings live. Lock OFF (or non-Custom) -> size set once,
-    // so the window can be dragged / resized freely afterwards.
-    UI::SetNextWindowSize(int(winSize.x), int(winSize.y), lockCustom ? UI::Cond::Always : UI::Cond::FirstUseEver);
+    // Custom -> size follows settings live (Always). Presets -> set once (FirstUseEver)
+    // so the user can freely drag / resize preset windows afterwards.
+    UI::SetNextWindowSize(int(winSize.x), int(winSize.y), customMode ? UI::Cond::Always : UI::Cond::FirstUseEver);
+
+    int themePushes = 0;
+    if (GalaxyTheme()) {
+        UI::PushStyleColor(UI::Col::WindowBg, vec4(0.055, 0.055, 0.067, GlassAlpha()));
+        UI::PushStyleColor(UI::Col::ChildBg, vec4(0.0, 0.0, 0.0, 0.16));
+        UI::PushStyleColor(UI::Col::FrameBg, vec4(1.0, 1.0, 1.0, 0.08));
+        UI::PushStyleColor(UI::Col::Border, vec4(1.0, 1.0, 1.0, 0.12));
+        UI::PushStyleColor(UI::Col::Text, vec4(1.0, 1.0, 1.0, 0.96));
+        UI::PushStyleColor(UI::Col::TextDisabled, vec4(1.0, 1.0, 1.0, 0.65));
+        themePushes = 6;
+    } else if (GoalTheme()) {
+        UI::PushStyleColor(UI::Col::WindowBg, vec4(0.055, 0.055, 0.067, 0.98));
+        UI::PushStyleColor(UI::Col::ChildBg, vec4(0.082, 0.082, 0.102, 1.0));
+        UI::PushStyleColor(UI::Col::Text, vec4(0.92, 0.92, 0.95, 1.0));
+        UI::PushStyleColor(UI::Col::TextDisabled, vec4(0.62, 0.62, 0.68, 1.0));
+        themePushes = 4;
+    }
 
     if (UI::Begin("Moon Phase Calendar", g_UIState.ShowCalendarWindow)) {
         UI::PushFontSize(16.0f * fontScale);
@@ -476,9 +637,10 @@ void RenderCalendarWindow() {
 
             RenderCalendarFooter();
         }
+        UI::PopFontSize();
     }
-    UI::PopFontSize();
     UI::End();
+    if (themePushes > 0) UI::PopStyleColor(themePushes);
 }
 
 /*

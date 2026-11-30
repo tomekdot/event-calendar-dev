@@ -14,6 +14,26 @@ namespace Notifications {
     */
     dictionary@ g_ShownNotificationIDs = dictionary();
 
+    // Combine the visible month with the next one so month-end notifications
+    // still find a future phase. Duplicate ids are skipped.
+    array<EventItem@>@ CollectNotificationEvents() {
+        array<EventItem@>@ all = array<EventItem@>();
+        dictionary seen;
+        array<array<EventItem@>@> lists;
+        lists.InsertLast(g_Events);
+        lists.InsertLast(g_UpcomingEvents);
+        for (uint l = 0; l < lists.Length; l++) {
+            if (lists[l] is null) continue;
+            for (uint i = 0; i < lists[l].Length; i++) {
+                EventItem@ e = lists[l][i];
+                if (e is null || seen.Exists(e.id)) continue;
+                seen[e.id] = true;
+                all.InsertLast(e);
+            }
+        }
+        return all;
+    }
+
     /*
      * Displays a single, formatted UI notification for a given event.
      * Also plays the corresponding sound for the moon phase.
@@ -56,12 +76,15 @@ namespace Notifications {
      * for any event occurring today or in the future, up to a configurable limit.
      */
     void ShowStartupNotifications() {
-        if (g_Events.IsEmpty() || !S_EnableNotifications) {
+        if (!S_EnableNotifications) {
             return;
         }
 
+        array<EventItem@>@ events = CollectNotificationEvents();
+        if (events is null || events.Length == 0) return;
+
         if (S_EnableDebug) {
-            trace(Moon::kLogTag + " Showing startup notifications for " + g_Events.Length + " events...");
+            trace(Moon::kLogTag + " Showing startup notifications for " + events.Length + " events...");
         }
         
         int64 nowMs = int64(Time::Stamp) * 1000;
@@ -70,8 +93,8 @@ namespace Notifications {
         int currentY, currentM, currentD;
         TimeUtils::UtcYMDFromMs(nowMs, currentY, currentM, currentD);
 
-        for (uint i = 0; i < g_Events.Length; i++) {
-            auto@ e = g_Events[i];
+        for (uint i = 0; i < events.Length; i++) {
+            auto@ e = events[i];
             if (e is null) {
                 continue;
             }
@@ -132,8 +155,11 @@ namespace Notifications {
         const int64 ONE_MINUTE_MS        = 60 * 1000;
               int64 notificationWindowMs = int64(S_NotifyMinutesBefore) * ONE_MINUTE_MS;
 
-        for (uint i = 0; i < g_Events.Length; i++) {
-            auto@ e = g_Events[i];
+        array<EventItem@>@ events = CollectNotificationEvents();
+        if (events is null || events.Length == 0) return;
+
+        for (uint i = 0; i < events.Length; i++) {
+            auto@ e = events[i];
             if (e is null) {
                 continue;
             }
@@ -160,7 +186,7 @@ namespace Notifications {
      */
     void ProcessAndShowNotifications() {
         // Exit early if there are no events to check or if notifications are disabled.
-        if (g_Events.IsEmpty() || S_NotifyMinutesBefore <= 0 || !S_EnableNotifications) {
+        if (S_NotifyMinutesBefore <= 0 || !S_EnableNotifications) {
             return;
         }
 

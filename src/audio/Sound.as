@@ -6,6 +6,12 @@
  * @param relPath The path to the audio file, relative to the plugin's execution directory.
  * @return A handle to the loaded Audio::Sample, or null if loading fails.
  */
+bool IsAbsolutePath(const string &in p) {
+    return (p.Length >= 2 && p.SubStr(1, 2) == ":\\") ||
+           (p.Length >= 2 && p.SubStr(0, 2) == "\\\\") ||
+           (p.Length >= 1 && p.SubStr(0, 1) == "/");
+}
+
 Audio::Sample@ LoadSampleRel(const string &in relPath) {
     if (relPath.Length == 0) {
         return null;
@@ -20,6 +26,17 @@ Audio::Sample@ LoadSampleRel(const string &in relPath) {
         }
     } catch {
         warn("[Moon] LoadSample threw an exception for path: " + relPath);
+    }
+
+    // Absolute path supplied by the user: load it directly.
+    if (IsAbsolutePath(relPath)) {
+        try {
+            if (IO::FileExists(relPath)) return Audio::LoadSampleFromAbsolutePath(relPath);
+            warn("[Moon] Audio file not found: " + relPath);
+        } catch {
+            warn("[Moon] LoadSampleFromAbsolutePath threw for: " + relPath);
+        }
+        return null;
     }
 
     // Fallback attempt: Construct an absolute path.
@@ -56,16 +73,41 @@ void LoadSpecificSample(PhaseKind phase) {
 
     string path = "";
     switch (phase) {
-        case PhaseKind::PK_NM:  path = kMoonSoundNMRel;  break;
-        case PhaseKind::PK_FQ:  path = kMoonSoundFQRel;  break;
-        case PhaseKind::PK_FM:  path = kMoonSoundFMRel;  break;
-        case PhaseKind::PK_LQ:  path = kMoonSoundLQRel;  break;
-        case PhaseKind::PK_INT: path = kMoonSoundINTRel; break;
+        case PhaseKind::PK_NM:  path = S_MoonSoundNewMoon;      break;
+        case PhaseKind::PK_FQ:  path = S_MoonSoundFirstQuarter; break;
+        case PhaseKind::PK_FM:  path = S_MoonSoundFullMoon;     break;
+        case PhaseKind::PK_LQ:  path = S_MoonSoundLastQuarter;  break;
+        case PhaseKind::PK_INT: path = S_MoonSoundIntermediate;  break;
         default: return; // Do nothing for unknown or unhandled phases.
     }
 
     if (path.Length > 0) {
-        @g_phaseSamples[phase] = LoadSampleRel(path);
+        // Check existence first: an optional custom file must not spam warnings
+        // when the user has not supplied one.
+        Audio::Sample@ custom = null;
+        if (IsAbsolutePath(path)) {
+            if (IO::FileExists(path)) {
+                try { @custom = Audio::LoadSampleFromAbsolutePath(path); } catch {}
+            }
+        } else {
+            auto@ self = Meta::ExecutingPlugin();
+            if (self !is null) {
+                string absPath = Path::Join(self.SourcePath, path);
+                if (IO::FileExists(absPath)) {
+                    try { @custom = Audio::LoadSampleFromAbsolutePath(absPath); } catch {}
+                }
+            }
+        }
+
+        @g_phaseSamples[phase] = custom;
+        if (g_phaseSamples[phase] is null) {
+            // No custom file for this phase: use the generic notification.
+            @g_phaseSamples[phase] = LoadSampleRel(kMoonSoundRel);
+        }
+        if (S_EnableDebug) {
+            trace("[Moon] Phase " + tostring(int(phase)) + " sound loaded: " +
+                  (g_phaseSamples[phase] !is null));
+        }
     }
 }
 

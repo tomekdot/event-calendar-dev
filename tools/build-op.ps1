@@ -20,7 +20,7 @@ $zipName = "$($name.ToLower() -replace '\s+', '-')-v$version.op"
 Write-Host "Building $zipName..." -ForegroundColor Cyan
 
 # Define patterns to exclude and directories to include
-$excludePatterns = @('\.op$', '\.git', '\.stage', 'dist')
+$excludePatterns = @('\.op$', '\.git', '\.stage', 'dist', 'assets\\screenshots')
 $includeDirs = @('assets', 'src', 'tools', '.github')
 if ($IncludeTests) { $includeDirs += 'tests' }
 
@@ -47,6 +47,12 @@ $destPath = Join-Path $distDir $zipName
 $relativeFiles = $files | ForEach-Object { Resolve-Path $_.FullName -Relative }
 
 if (Test-Path $destPath) { Remove-Item $destPath }
-Compress-Archive -Path $relativeFiles -DestinationPath $destPath -CompressionLevel Optimal
+
+# Compress-Archive only accepts a .zip destination in current PowerShell, so
+# build a zip first and then rename it to the Openplanet .op extension.
+$zipPath = Join-Path $distDir ($zipName -replace '\.op$', '.zip')
+if (Test-Path $zipPath) { Remove-Item $zipPath }
+Compress-Archive -Path $relativeFiles -DestinationPath $zipPath -CompressionLevel Optimal
+Move-Item -Path $zipPath -Destination $destPath
 
 Write-Host "Done! File created at: $destPath" -ForegroundColor Green

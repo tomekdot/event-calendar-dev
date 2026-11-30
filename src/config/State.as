@@ -11,20 +11,9 @@ const int64 kOneHourMs   = 60 * kOneMinuteMs;
 // These constants define the relative paths to audio samples.
 // They are defined separately to allow for easy customization in the future.
 
-// A constant holding the default relative path for notification sounds.
+// Generic fallback sample. Per-phase paths are editable [Setting] strings.
 const string kDefaultNotificationSound = "assets/sounds/moon-notification.wav";
-// The path for the generic, fallback moon sound.
 const string kMoonSoundRel             = kDefaultNotificationSound;
-// The path for the New Moon sound. 
-const string kMoonSoundNMRel           = kDefaultNotificationSound;
-// The path for the First Quarter sound. 
-const string kMoonSoundFQRel  		   = kDefaultNotificationSound;
-// The path for the Full Moon sound. 
-const string kMoonSoundFMRel   		   = kDefaultNotificationSound;
-// The path for the Last Quarter sound. 
-const string kMoonSoundLQRel    	   = kDefaultNotificationSound;
-// The path for intermediate phase sounds (e.g., crescent, gibbous). 
-const string kMoonSoundINTRel 		   = kDefaultNotificationSound;
 
 
 // --- UI State ---
@@ -58,6 +47,10 @@ int    g_LastFetchedMonth          = 0;
 bool   g_InitialNotificationsShown = false;
 // Stores the last API error message. Empty string means no error.
 string g_ApiError                  = "";
+// Where the visible phase data came from: USNO, Open-Meteo, NASA, Local or Cache.
+string g_DataSource                = "Unknown";
+// Phases of the month after the one in view, used for notifications at month end.
+array<EventItem@> g_UpcomingEvents;
 
 
 // --- Month Event Cache ---

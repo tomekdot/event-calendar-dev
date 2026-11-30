@@ -60,24 +60,18 @@ namespace Moon {
     }
 
     /*
-     * Returns a specific color (`vec4`) for a given moon phase, suitable for UI highlighting.
+     * Returns the user-configured colour for a given moon phase. The five
+     * colours are named settings shown as colour pickers in Openplanet.
      * @param t The phase title string.
-     * @return A color vector (RGBA).
+     * @return The palette colour (RGBA).
      */
     vec4 PhaseColorForTitleLower(const string &in t) {
-        // Brightness follows the real illuminated fraction of the Moon's disc,
-        // but kept in a mid range so the button text stays readable on every phase
-        // (a near-white background would hide the light text).
-        //   Full Moon      = brightest
-        //   First/Last Qtr = mid
-        //   Intermediate   = darker
-        //   New Moon       = darkest
         switch (GetPhaseKind(t)) {
-            case PhaseKind::PK_FM: return vec4(0.62, 0.62, 0.62, 1.0); // Full Moon  - brightest (still readable)
-            case PhaseKind::PK_FQ: return vec4(0.52, 0.52, 0.52, 1.0); // First Quarter - mid
-            case PhaseKind::PK_LQ: return vec4(0.52, 0.52, 0.52, 1.0); // Last Quarter  - mid
-            case PhaseKind::PK_NM: return vec4(0.34, 0.34, 0.34, 1.0); // New Moon   - darkest
-            default:               return vec4(0.43, 0.43, 0.43, 1.0); // Intermediate - between new & quarter
+            case PhaseKind::PK_FM: return S_FullMoonColour;
+            case PhaseKind::PK_FQ: return S_FirstQuarterColour;
+            case PhaseKind::PK_LQ: return S_LastQuarterColour;
+            case PhaseKind::PK_NM: return S_NewMoonColour;
+            default:               return S_IntermediatePhaseColour;
         }
     }
 

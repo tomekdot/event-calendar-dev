@@ -23,6 +23,55 @@ enum EUiScale {
     Custom      = 6    // your own width / height (see below)   -> see below
 }
 
+// Theme for the moon-phase calendar.
+enum ETheme {
+    Classic    = 0,   // original blue accents (default)
+    GoalAdvent = 1,   // dark cards, light labels
+    Galaxy     = 2    // transparent glass, fixed frosted buttons
+}
+
+[Setting category="UI" name="Theme" description="Classic blue / GoalAdvent dark / Galaxy glass. Button colours can be set below."]
+ETheme S_Theme = ETheme::Classic;
+
+/*
+ * Button palette for the calendar, used by both themes.
+ */
+[Setting category="UI" name="Button colour" description="Calendar button base colour." color]
+vec4 S_ButtonColour = vec4(0.537255, 0.537255, 0.537255, 1.0); // #898989FF
+[Setting category="UI" name="Button hover colour" description="Calendar button hover colour." color]
+vec4 S_ButtonHoverColour = vec4(0.17, 0.17, 0.21, 1.0);
+[Setting category="UI" name="Button active colour" description="Calendar button pressed colour." color]
+vec4 S_ButtonActiveColour = vec4(0.21, 0.21, 0.26, 1.0);
+[Setting category="UI" name="Button text colour" description="Calendar button label colour." color]
+vec4 S_ButtonTextColour = vec4(0.92, 0.92, 0.95, 1.0);
+
+/*
+ * Moon-phase palette. Each phase has its own named colour setting, shown as a
+ * colour picker in Openplanet settings (same pattern as Dashboard.op by Miss).
+ */
+[Setting category="Moon colours" name="New Moon colour" description="Tile colour for New Moon." color]
+vec4 S_NewMoonColour = vec4(0.34, 0.34, 0.34, 1.0);
+[Setting category="Moon colours" name="First Quarter colour" description="Tile colour for First Quarter." color]
+vec4 S_FirstQuarterColour = vec4(0.52, 0.52, 0.52, 1.0);
+[Setting category="Moon colours" name="Full Moon colour" description="Tile colour for Full Moon." color]
+vec4 S_FullMoonColour = vec4(0.62, 0.62, 0.62, 1.0);
+[Setting category="Moon colours" name="Last Quarter colour" description="Tile colour for Last Quarter." color]
+vec4 S_LastQuarterColour = vec4(0.52, 0.52, 0.52, 1.0);
+[Setting category="Moon colours" name="Intermediate phase colour" description="Tile colour for any intermediate phase." color]
+vec4 S_IntermediatePhaseColour = vec4(0.43, 0.43, 0.43, 1.0);
+
+/*
+ * Galaxy opacity controls. They belong to the Theme dropdown only: there is
+ * no separate Galaxy on/off switch. The if= gate hides the rows; UI.as applies
+ * the same S_Theme check when rendering.
+ */
+[Setting category="UI" name="Glass opacity" description="Galaxy theme only: window transparency. Lower = more transparent." min=0.15 max=0.80 if="S_Theme Galaxy"]
+float S_GlassOpacity = 0.45f;
+
+[Setting category="UI" name="Button opacity" description="Galaxy theme only: frosted button strength. Lower = more transparent." min=0.05 max=0.60 if="S_Theme Galaxy"]
+float S_ButtonOpacity = 0.14f;
+
+
 /*
  * UI size preset.
  * Choose the one that fits your screen — lower = smaller windows (good for
@@ -124,7 +173,7 @@ bool S_ShowCalendarOnStart = false;
  * If true, the calendar also appears in Openplanet's main menu bar.
  */
 [Setting category="General" name="Show Calendar in Main Menu" description="Show calendar in Openplanet's main menu bar"]
-bool S_ShowCalendarInMainMenu = true;
+bool S_ShowCalendarInMainMenu = false;
 
 /*
  * If true, the calendar opens as a modal popup and blocks the outside background.
@@ -147,6 +196,9 @@ bool S_BlockOutsideAboutSupportBg = false;
  */
 [Setting category="Fetch" name="API URL" description="USNO API endpoint"]
 string S_MoonApiUrl = "https://aa.usno.navy.mil/api/moon/phases/date";
+
+[Setting category="Fetch" name="Show data source" description="Shows the active phase source in the calendar footer: USNO, Open-Meteo fallback, Local calculation or Cache."]
+bool S_ShowDataSource = false;
 
 /*
  * If true, the plugin will always fetch data starting from the current system date.
@@ -203,8 +255,24 @@ bool S_MoonTestSound = false;
  * If true, enables the use of different sounds for different moon phases (e.g., a specific
  * sound for Full Moon). Requires 'Play Sounds' to be enabled.
  */
-[Setting category="Notifications" name="Phase-specific Sounds" description="Play sounds for specific phases only"]
+[Setting category="Notifications" name="Phase-specific Sounds" description="Use one sound per moon phase. Drop your own WAV files into assets/sounds/: new-moon.wav, first-quarter.wav, full-moon.wav, last-quarter.wav, intermediate.wav. Missing files fall back to moon-notification.wav."]
 bool S_MoonPhaseSounds = false;
+
+/*
+ * Per-phase sound paths. Edit these in Settings to point at your own WAV files.
+ * Relative paths are resolved against the plugin folder; absolute paths work too.
+ * An empty or missing file falls back to moon-notification.wav.
+ */
+[Setting category="Notifications" name="New Moon sound" description="WAV path for New Moon. Relative to plugin folder or absolute." if="S_MoonPhaseSounds"]
+string S_MoonSoundNewMoon = "assets/sounds/new-moon.wav";
+[Setting category="Notifications" name="First Quarter sound" description="WAV path for First Quarter. Relative to plugin folder or absolute." if="S_MoonPhaseSounds"]
+string S_MoonSoundFirstQuarter = "assets/sounds/first-quarter.wav";
+[Setting category="Notifications" name="Full Moon sound" description="WAV path for Full Moon. Relative to plugin folder or absolute." if="S_MoonPhaseSounds"]
+string S_MoonSoundFullMoon = "assets/sounds/full-moon.wav";
+[Setting category="Notifications" name="Last Quarter sound" description="WAV path for Last Quarter. Relative to plugin folder or absolute." if="S_MoonPhaseSounds"]
+string S_MoonSoundLastQuarter = "assets/sounds/last-quarter.wav";
+[Setting category="Notifications" name="Intermediate phase sound" description="WAV path for any other phase. Relative to plugin folder or absolute." if="S_MoonPhaseSounds"]
+string S_MoonSoundIntermediate = "assets/sounds/intermediate.wav";
 
 /*
  * The volume (gain) for notification sounds. 0.0 is silent, 1.0 is normal volume.

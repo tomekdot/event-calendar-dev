@@ -69,7 +69,7 @@ class UIState {
     int    SelectedDay         = 0;
 
     // A flag to control the visibility of the main calendar window.
-    bool   ShowCalendarWindow  = true;
+    bool   ShowCalendarWindow  = false;
 
     // A flag to control the visibility of the overlay calendar window.
     bool   ShowOverlayCalendar = false;

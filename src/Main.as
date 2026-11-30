@@ -29,9 +29,11 @@ void InitializePluginState() {
  * periodic polling and notification monitoring.
  */
 void Main() {
+    print("[event-calendar] Theme value: " + tostring(int(S_Theme)));
     InitializePluginState();
     PreloadSounds();
     Fetch::FetchLatestData();
+    Fetch::RefreshUpcomingMonth();
     
     // Start the long-running background tasks.
     startnew(PollingCoroutine);     
@@ -53,6 +55,7 @@ void PollingCoroutine() {
         // Fetch the latest data, which will update the global event list.
         if (S_EnableMoon) {
             Fetch::FetchLatestData();
+            Fetch::RefreshUpcomingMonth();
         }
     }
 }
@@ -64,13 +67,20 @@ void PollingCoroutine() {
  */
 void NotificationMonitorCoroutine() {
     while (true) {
-        // On the first run, wait a few seconds to ensure the initial data fetch has completed
-        // before trying to show any notifications.
+        // Startup notifications need BOTH the current month and the next one:
+        // at month end the visible month has no future phase. The next-month
+        // fetch runs in its own coroutine, so wait until it has produced data.
         if (!g_InitialNotificationsShown) {
-            sleep(5000); 
+            if (g_UpcomingEvents.Length == 0) {
+                sleep(2000);
+                continue;
+            }
+            trace("[Moon] Startup notifications: visible=" + tostring(g_Events.Length) +
+                  " upcoming=" + tostring(g_UpcomingEvents.Length));
+            Notifications::ShowStartupNotifications();
+            g_InitialNotificationsShown = true;
         }
         
-        // After the initial notifications have been shown, this check will proceed without a delay.
         Notifications::ProcessAndShowNotifications();
         
         // Wait for one minute before the next check.

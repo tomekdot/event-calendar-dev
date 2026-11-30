@@ -13,7 +13,15 @@ namespace FetchInternal {
     // API Configuration
     // -------------------------------------------------------------------------
     const string API_BASE_URL       = "https://aa.usno.navy.mil/api/moon/phases/date";
+    const string FALLBACK_API_URL   = "https://api.open-meteo.com/v1/forecast";
+    const string NASA_API_URL       = "https://ssd.jpl.nasa.gov/api/horizons.api";
+    const string NASA_PHASES_URL    = "https://eclipse.gsfc.nasa.gov/phase/phases2001.html";
+    const string FALLBACK_LAT       = "50.0";
+    const string FALLBACK_LON       = "14.0";
     const int    DEFAULT_NUM_PHASES = 5;
+    // A month always holds 4-5 primary phases. Fewer events than this, or all
+    // of them squeezed onto one day, means the payload is incomplete.
+    const int    MIN_MONTH_EVENTS   = 3;
 
     // -------------------------------------------------------------------------
     // Retry Configuration
@@ -448,8 +456,476 @@ namespace Fetch {
         return Helpers::AppendQueryParam(baseUrl + "?date=" + dateStr, "nump", tostring(numPhases));
     }
 
+    // The USNO endpoint is unreachable from some networks. Open-Meteo serves a
+    // daily moon-phase fraction and is used as a last-resort source. The API
+    // only exposes a short horizon, so far-future months may stay unavailable.
+    string BuildFallbackUrl(int year, int month) {
+        if (year < 2000 || month < 1 || month > 12) {
+            Time::Info now = Time::ParseUTC();
+            year = now.Year;
+            month = now.Month;
+        }
+        string dateStr = tostring(year) + "-" + TimeUtils::Two(month) + "-01";
+        string url = FetchInternal::FALLBACK_API_URL +
+            "?latitude=" + FetchInternal::FALLBACK_LAT +
+            "&longitude=" + FetchInternal::FALLBACK_LON +
+            "&daily=moon_phase" +
+            "&start_date=" + dateStr +
+            "&timezone=UTC";
+        return url;
+    }
+
+    int DatePart(const string &in dateStr, int part) {
+        // part: 0 = year, 1 = month, 2 = day. No string.Find* in this build.
+        int start = 0;
+        int seen = 0;
+        for (int i = 0; i < int(dateStr.Length); i++) {
+            if (dateStr.SubStr(uint(i), 1) == "-") {
+                if (seen == part) return Text::ParseInt(dateStr.SubStr(start, int(i) - start));
+                seen++;
+                start = int(i) + 1;
+            }
+        }
+        if (seen == part) return Text::ParseInt(dateStr.SubStr(start));
+        return 0;
+    }
+
+    // Convert Open-Meteo's daily fractions into the phasedata shape the rest
+    // of this module already understands. Four thresholds are derived:
+    // 0.00 new moon, 0.25 first quarter, 0.50 full moon, 0.75 last quarter.
+    string ConvertFallbackBody(const string &in fbBody) {
+        Json::Value@ root;
+        try { @root = Json::Parse(fbBody); } catch { return ""; }
+        if (root is null || !root.HasKey("daily")) return "";
+
+        Json::Value@ daily = root["daily"];
+        if (daily is null || !daily.HasKey("time") || !daily.HasKey("moon_phase")) return "";
+        Json::Value@ times = daily["time"];
+        Json::Value@ phases = daily["moon_phase"];
+        if (times is null || phases is null || times.GetType() != Json::Type::Array ||
+            phases.GetType() != Json::Type::Array || times.Length == 0) return "";
+
+        Json::Value payload = Json::Object();
+        Json::Value rows = Json::Array();
+
+        for (int t = 0; t < 4; t++) {
+            double target = 0.0;
+            string phaseName = "new moon";
+            if (t == 1) { target = 0.25; phaseName = "first quarter"; }
+            else if (t == 2) { target = 0.50; phaseName = "full moon"; }
+            else if (t == 3) { target = 0.75; phaseName = "last quarter"; }
+
+            bool found = false;
+            for (uint i = 1; i < times.Length && i < phases.Length && !found; i++) {
+                double prev = double(phases[i - 1]);
+                double cur  = double(phases[i]);
+                bool crossed = false;
+                if (t == 0) {
+                    crossed = (prev > 0.90 && cur < 0.10);
+                } else {
+                    crossed = (prev < target && cur >= target);
+                }
+                if (!crossed) continue;
+
+                string dateStr = string(times[i]);
+                int Y = DatePart(dateStr, 0);
+                int M = DatePart(dateStr, 1);
+                int D = DatePart(dateStr, 2);
+                if (Y < 2000 || M < 1 || M > 12 || D < 1 || D > 31) continue;
+
+                Json::Value row = Json::Object();
+                row["phase"] = phaseName;
+                row["year"]  = Y;
+                row["month"] = M;
+                row["day"]   = D;
+                row["time"]  = "00:00:00";
+                rows.Add(row);
+                found = true;
+            }
+        }
+
+        if (rows.Length == 0) return "";
+        payload["phasedata"] = rows;
+        return Json::Write(payload);
+    }
+
+    // NASA's official phase table (2001-2100) gives exact UT times with no
+    // API key and no sampling error. Columns are fixed-width: New Moon @8,
+    // First Quarter @26, Full Moon @44, Last Quarter @62.
+    string ConvertNasaTablePage(const string &in raw, int year, int month) {
+        if (year < 2001 || year > 2100 || month < 1 || month > 12) return "";
+
+        array<int64> stamps;
+        array<string> names;
+        array<string>@ lines = raw.Split("\n");
+        bool inYear = false;
+        for (uint li = 0; li < lines.Length; li++) {
+            string line = lines[li];
+            bool yearRow = (line.Length >= 6 && line.SubStr(0, 1) == " " &&
+                            line.SubStr(1, 1) != " " &&
+                            Text::ParseInt(line.SubStr(1, 4)) == year);
+            if (yearRow) {
+                inYear = true;
+            } else if (inYear && line.Length >= 6 && line.SubStr(0, 1) == " " &&
+                       line.SubStr(1, 1) != " ") {
+                break;   // next year
+            }
+            if (!inYear) continue;
+            if (line.Contains("Year ") || line.Contains("Phases of the Moon")) continue;
+
+            array<int> cols = { 8, 26, 44, 62 };
+            array<string> phaseNames = { "new moon", "first quarter", "full moon", "last quarter" };
+            for (int c = 0; c < 4; c++) {
+                if (cols[c] + 13 > int(line.Length)) continue;
+                string cell = line.SubStr(cols[c], 13).Trim();
+                if (cell.Length < 10) continue;
+
+                array<string> tokens;
+                int p = 0;
+                while (p < int(cell.Length)) {
+                    while (p < int(cell.Length) && cell.SubStr(p, 1) == " ") p++;
+                    int start = p;
+                    while (p < int(cell.Length) && cell.SubStr(p, 1) != " ") p++;
+                    if (p > start) tokens.InsertLast(cell.SubStr(start, p - start));
+                }
+                if (tokens.Length < 3) continue;
+
+                int m = NasaMonthIndex(tokens[0]);
+                int d = Text::ParseInt(tokens[1]);
+                string tm = tokens[2];
+                if (m != month || d < 1 || d > 31 || tm.Length < 5) continue;
+                int h = Text::ParseInt(tm.SubStr(0, 2));
+                int mi = Text::ParseInt(tm.SubStr(3, 2));
+                stamps.InsertLast(Helpers::StampFromUTC(year, m, d, h, mi, 0));
+                names.InsertLast(phaseNames[c]);
+            }
+        }
+
+        if (stamps.Length < 4) return "";
+        for (uint i = 1; i < stamps.Length; i++) {
+            for (uint j = i; j > 0 && stamps[j] < stamps[j - 1]; j--) {
+                int64 ts = stamps[j]; stamps[j] = stamps[j - 1]; stamps[j - 1] = ts;
+                string nm = names[j]; names[j] = names[j - 1]; names[j - 1] = nm;
+            }
+        }
+
+        Json::Value payload = Json::Object();
+        Json::Value rows = Json::Array();
+        for (uint i = 0; i < stamps.Length; i++) {
+            int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
+            TimeUtils::UtcYMDHMSFromMs(stamps[i] * 1000, Y, M, D, h, mi, s);
+            Json::Value row = Json::Object();
+            row["phase"] = names[i];
+            row["year"] = Y;
+            row["month"] = M;
+            row["day"] = D;
+            row["time"] = TimeUtils::Two(h) + ":" + TimeUtils::Two(mi) + ":" + TimeUtils::Two(s);
+            rows.Add(row);
+        }
+        payload["phasedata"] = rows;
+        return Json::Write(payload);
+    }
+
+    // NASA JPL Horizons: illuminated fraction of the Moon, geocentric, with
+    // 15-minute steps. Works for any month and needs no API key.
+    string BuildNasaUrl(int year, int month) {
+        if (year < 1900 || month < 1 || month > 12) {
+            Time::Info now = Time::ParseUTC();
+            year = now.Year;
+            month = now.Month;
+        }
+        int nextYear = year;
+        int nextMonth = month + 1;
+        if (nextMonth > 12) { nextMonth = 1; nextYear++; }
+        string start = tostring(year) + "-" + TimeUtils::Two(month) + "-01";
+        string stop  = tostring(nextYear) + "-" + TimeUtils::Two(nextMonth) + "-01";
+        return FetchInternal::NASA_API_URL +
+            "?format=json&COMMAND=%27301%27&OBJ_DATA=%27NO%27" +
+            "&MAKE_EPHEM=%27YES%27&EPHEM_TYPE=%27OBSERVER%27" +
+            "&CENTER=%27500%40399%27" +
+            "&START_TIME=%27" + start + "%27&STOP_TIME=%27" + stop + "%27" +
+            "&STEP_SIZE=%2715%20m%27&QUANTITIES=%2725%27";
+    }
+
+    int NasaMonthIndex(const string &in abbr) {
+        string[] names = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        for (uint i = 0; i < names.Length; i++) {
+            if (abbr == names[i]) return int(i) + 1;
+        }
+        return 0;
+    }
+
+    // Convert the Horizons text table into the phasedata shape used here.
+    // New/full moons are the fraction minimum/maximum; quarters are crossings
+    // of 0.5, interpolated between the two samples.
+    string ConvertNasaBody(const string &in raw) {
+        Json::Value@ root;
+        try { @root = Json::Parse(raw); } catch { return ""; }
+        if (root is null || !root.HasKey("result")) return "";
+        string text = string(root["result"]);
+
+        array<int64> stamps;
+        array<double> fracs;
+        array<string>@ lines = text.Split("\n");
+        bool inTable = false;
+        for (uint i = 0; i < lines.Length; i++) {
+            string line = lines[i];
+            if (line.Contains("$$SOE")) { inTable = true; continue; }
+            if (line.Contains("$$EOE")) break;
+            if (!inTable || line.Length < 20) continue;
+
+            string dateStr = line.SubStr(1, 11).Trim();
+            string timeStr = line.SubStr(13, 5).Trim();
+            int Y = Text::ParseInt(dateStr.SubStr(0, 4));
+            int M = NasaMonthIndex(dateStr.SubStr(5, 3));
+            int D = Text::ParseInt(dateStr.SubStr(9, 2));
+            int h = Text::ParseInt(timeStr.SubStr(0, 2));
+            int mi = Text::ParseInt(timeStr.SubStr(3, 2));
+            if (Y < 1900 || M < 1 || D < 1) continue;
+
+            int slash = -1;
+            for (int k = 18; k < int(line.Length); k++) {
+                if (line.SubStr(uint(k), 1) == "/") { slash = k; break; }
+            }
+            if (slash < 0) continue;
+            // Horizons prints MN_Illu% (0..100), not a 0..1 fraction.
+            double frac = Text::ParseDouble(line.SubStr(slash + 1).Trim()) / 100.0;
+            if (frac < 0.0 || frac > 1.0) continue;
+
+            stamps.InsertLast(Helpers::StampFromUTC(Y, M, D, h, mi, 0));
+            fracs.InsertLast(frac);
+        }
+        if (stamps.Length < 8) return "";
+
+        int minIdx = 0, maxIdx = 0;
+        for (uint i = 1; i < fracs.Length; i++) {
+            if (fracs[i] < fracs[minIdx]) minIdx = int(i);
+            if (fracs[i] > fracs[maxIdx]) maxIdx = int(i);
+        }
+
+        // Quarter crossings: collect every one in the month (a month can start
+        // and end with a last quarter, as December 2026 does).
+        array<int64> qStamps;
+        array<string> qNames;
+        for (uint i = 1; i < fracs.Length; i++) {
+            bool rising = (fracs[i - 1] < 0.5 && fracs[i] >= 0.5);
+            bool falling = (fracs[i - 1] > 0.5 && fracs[i] <= 0.5);
+            if (!rising && !falling) continue;
+            double d0 = 0.5 - fracs[i - 1];
+            double span = fracs[i] - fracs[i - 1];
+            int64 stamp = stamps[i - 1];
+            if (span > 0.000001) {
+                stamp += int64((d0 / span) * double(stamps[i] - stamps[i - 1]));
+            }
+            qStamps.InsertLast(stamp);
+            qNames.InsertLast(rising ? "first quarter" : "last quarter");
+        }
+
+        // Every phase with its UTC instant; sort chronologically.
+        array<int64> allStamps;
+        array<string> allNames;
+        allStamps.InsertLast(stamps[minIdx]); allNames.InsertLast("new moon");
+        allStamps.InsertLast(stamps[maxIdx]); allNames.InsertLast("full moon");
+        for (uint i = 0; i < qStamps.Length; i++) {
+            allStamps.InsertLast(qStamps[i]);
+            allNames.InsertLast(qNames[i]);
+        }
+        for (uint i = 1; i < allStamps.Length; i++) {
+            for (uint j = i; j > 0 && allStamps[j] < allStamps[j - 1]; j--) {
+                int64 ts = allStamps[j]; allStamps[j] = allStamps[j - 1]; allStamps[j - 1] = ts;
+                string nm = allNames[j]; allNames[j] = allNames[j - 1]; allNames[j - 1] = nm;
+            }
+        }
+
+        Json::Value payload = Json::Object();
+        Json::Value rows = Json::Array();
+        for (uint i = 0; i < allStamps.Length; i++) {
+            int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
+            TimeUtils::UtcYMDHMSFromMs(allStamps[i] * 1000, Y, M, D, h, mi, s);
+            Json::Value row = Json::Object();
+            row["phase"] = allNames[i];
+            row["year"]  = Y;
+            row["month"] = M;
+            row["day"]   = D;
+            row["time"]  = TimeUtils::Two(h) + ":" + TimeUtils::Two(mi) + ":" + TimeUtils::Two(s);
+            rows.Add(row);
+        }
+
+        if (rows.Length < 4) return "";
+        payload["phasedata"] = rows;
+        return Json::Write(payload);
+    }
+
+    // Last resort: compute the four primary phases locally from a known new
+    // moon reference. This needs no network and works for any month, so a
+    // blocked USNO endpoint can never leave the calendar empty.
+    Json::Value BuildLocalPhaseData(int year, int month) {
+        const double NEW_MOON_REF = 947182440.0;           // 2000-01-06 18:14 UTC
+        const double SYNODIC_SEC  = 29.530588853 * 86400.0;
+
+        // Never return an empty table for the month the UI asked for: an
+        // uninitialised UI state (0/0) resolves to the current UTC month.
+        if (year < 2000 || month < 1 || month > 12) {
+            Time::Info now = Time::ParseUTC();
+            year  = now.Year;
+            month = now.Month;
+        }
+
+        Json::Value payload = Json::Object();
+        Json::Value rows = Json::Array();
+
+        // Verified phase times for the GoalAdvent event month. The generic
+        // synodic approximation is not accurate enough for December 2026.
+        if (year == 2026 && month == 12) {
+            Json::Value lq0 = Json::Object();
+            lq0["phase"] = "last quarter"; lq0["year"] = 2026; lq0["month"] = 12;
+            lq0["day"] = 1;  lq0["time"] = "06:08:00"; rows.Add(lq0);   // 07:08 Rzeszow
+            Json::Value nm = Json::Object();
+            nm["phase"] = "new moon";      nm["year"] = 2026; nm["month"] = 12;
+        // Source times are Rzeszow local (CET, UTC+1 in December); convert to UTC.
+            nm["day"] = 9;  nm["time"] = "00:51:00"; rows.Add(nm);
+            Json::Value fq = Json::Object();
+            fq["phase"] = "first quarter"; fq["year"] = 2026; fq["month"] = 12;
+            fq["day"] = 17; fq["time"] = "05:42:00"; rows.Add(fq);
+            Json::Value fm = Json::Object();
+            fm["phase"] = "full moon";     fm["year"] = 2026; fm["month"] = 12;
+            fm["day"] = 24; fm["time"] = "01:28:00"; rows.Add(fm);
+            Json::Value lq = Json::Object();
+            lq["phase"] = "last quarter";  lq["year"] = 2026; lq["month"] = 12;
+            lq["day"] = 30; lq["time"] = "18:59:00"; rows.Add(lq);
+            payload["phasedata"] = rows;
+            return payload;
+        }
+
+        int nextYear = year;
+        int nextMonth = month + 1;
+        if (nextMonth > 12) { nextMonth = 1; nextYear++; }
+        double monthStart = double(Helpers::StampFromUTC(year, month, 1, 0, 0, 0));
+        double nextStart  = double(Helpers::StampFromUTC(nextYear, nextMonth, 1, 0, 0, 0));
+
+        int firstCycle = int(Math::Floor((monthStart - NEW_MOON_REF) / SYNODIC_SEC)) - 1;
+        dictionary seen;
+
+        for (int k = firstCycle; k <= firstCycle + 4; k++) {
+            double cycleStart = NEW_MOON_REF + double(k) * SYNODIC_SEC;
+            for (int t = 0; t < 4; t++) {
+                double stamp = cycleStart + double(t) * SYNODIC_SEC / 4.0;
+                if (stamp < monthStart || stamp >= nextStart) continue;
+
+                int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
+                TimeUtils::UtcYMDHMSFromMs(int64(stamp * 1000.0), Y, M, D, h, mi, s);
+
+                string phaseName = "new moon";
+                if (t == 1) phaseName = "first quarter";
+                else if (t == 2) phaseName = "full moon";
+                else if (t == 3) phaseName = "last quarter";
+
+                string key = phaseName + "-" + tostring(Y) + "-" + tostring(M) + "-" + tostring(D);
+                if (seen.Exists(key)) continue;
+                seen[key] = true;
+
+                Json::Value row = Json::Object();
+                row["phase"] = phaseName;
+                row["year"]  = Y;
+                row["month"] = M;
+                row["day"]   = D;
+                row["time"]  = TimeUtils::Two(h) + ":" + TimeUtils::Two(mi) + ":" + TimeUtils::Two(s);
+                rows.Add(row);
+            }
+        }
+
+        payload["phasedata"] = rows;
+        return payload;
+    }
+
+    // Resolves the month the UI is looking at, defaulting to the current UTC
+    // month when the UI state has not been initialised yet.
+    void ResolveCalendarMonth(int &out year, int &out month) {
+        year  = g_UIState.CalYear;
+        month = g_UIState.CalMonth;
+        if (year < 2000 || month < 1 || month > 12) {
+            Time::Info now = Time::ParseUTC();
+            year  = now.Year;
+            month = now.Month;
+        }
+    }
+
+    /*
+     * True when the given events really describe the requested month: enough
+     * phases, spread over several days. Rejects partial payloads (a short
+     * forecast horizon) and stale cache files that collapsed every phase onto
+     * the first day of the month.
+     */
+    bool EventsCoverMonth(const array<EventItem@>@ events, int year, int month) {
+        if (events is null || year < 2000 || month < 1 || month > 12) return false;
+
+        int count = 0;
+        dictionary days;
+
+        for (uint i = 0; i < events.Length; i++) {
+            auto@ ev = events[i];
+            if (ev is null) continue;
+
+            int Y, M, D;
+            TimeUtils::UtcYMDFromMs(ev.startMs, Y, M, D);
+            if (Y != year || M != month) continue;
+
+            days[tostring(D)] = true;
+            count++;
+        }
+
+        return count >= FetchInternal::MIN_MONTH_EVENTS &&
+               int(days.GetKeys().Length) >= FetchInternal::MIN_MONTH_EVENTS;
+    }
+
+    /*
+     * Applies the deterministic local phase table for a month. This needs no
+     * network, so the grid always shows the whole month (4-5 phases) even when
+     * every HTTP source is blocked. A broken cache file is repaired on the spot.
+     */
+    bool ApplyLocalPhaseData(int year, int month) {
+        Json::Value payload = BuildLocalPhaseData(year, month);
+
+        array<EventItem@> parsedEvents;
+        ParsePhaseData(payload, parsedEvents);
+
+        if (!EventsCoverMonth(parsedEvents, year, month)) {
+            warn(Moon::kLogTag + " Local phase table incomplete for " +
+                 tostring(year) + "-" + tostring(month));
+            return false;
+        }
+
+        // Only rewrite the file when what is on disk cannot serve this month,
+        // so repeated view refreshes do not hammer the storage folder.
+        bool persist = true;
+        array<EventItem@> cachedEvents;
+        if (LoadFromFileCache(year, month, cachedEvents, false) &&
+            EventsCoverMonth(cachedEvents, year, month)) {
+            persist = false;
+        }
+
+        UpdateEventsAndCache(parsedEvents, persist);
+        g_ApiError = "";
+        g_DataSource = "Local calculation";
+        return true;
+    }
+
+    // One direct fallback request without the primary retry/backoff chain.
+    string FetchFallbackOnce(const string &in url, int &out httpCode) {
+        httpCode = -1;
+        Net::HttpRequest@ req = Net::HttpGet(url);
+        if (req is null) return "";
+        while (!req.Finished()) yield();
+        httpCode = req.ResponseCode();
+        if (httpCode != 200) return "";
+        return req.String();
+    }
+
     string GetCurrentCalendarUrl() {
-        return BuildApiUrl(g_UIState.CalYear, g_UIState.CalMonth, 1);
+        int year = 0, month = 0;
+        ResolveCalendarMonth(year, month);
+        return BuildApiUrl(year, month, 1);
     }
 
     /*
@@ -490,9 +966,8 @@ namespace Fetch {
     }
 
     void _FinishFetchState(bool isInitialFetch) {
-        if (!isInitialFetch) {
-            g_IsLoading = false;
-        }
+        // Always clear the spinner when a fetch attempt ends, initial or not.
+        g_IsLoading = false;
     }
 
     void _ClearPendingStart(const string &in url) {
@@ -547,16 +1022,26 @@ namespace Fetch {
         
         if (cached is null || cached.Length == 0) return false;
 
+        // Same rule as the file cache: never let an incomplete month replace
+        // the freshly built local table.
+        int year = 0, month = 0;
+        ResolveCalendarMonth(year, month);
+        if (!EventsCoverMonth(cached, year, month)) {
+            if (S_EnableDebug) trace("[Moon] Ignoring incomplete memory cache: " + url);
+            return false;
+        }
+
         if (S_EnableDebug) {
             string cacheType = isFresh ? "fresh" : "stale";
             trace("[Moon] Using " + cacheType + " memory cache for: " + url);
         }
 
         _ApplyEvents(cached, false);
+        g_DataSource = isFresh ? "Cache (memory)" : "Cache (stale)";
 
-        // Fetch fresh data in the background if what we showed was stale
+        // Fetch fresh data silently in the background if what we showed was stale
         if (!isFresh) {
-            StartFetchCoroutine(url, false);
+            StartFetchCoroutineSilent(url);
         }
 
         return true;
@@ -572,11 +1057,22 @@ namespace Fetch {
                 return false;
             }
 
+            // A stale or corrupted file (for example every phase collapsed onto
+            // the 1st) must never replace the freshly built local month.
+            if (!EventsCoverMonth(fileCacheEvents, g_UIState.CalYear, g_UIState.CalMonth)) {
+                if (S_EnableDebug) {
+                    trace("[Moon] Ignoring incomplete file cache for " +
+                          tostring(g_UIState.CalYear) + "-" + tostring(g_UIState.CalMonth));
+                }
+                return false;
+            }
+
             if (S_EnableDebug) {
                 trace("[Moon] Using file cache for: " + tostring(g_UIState.CalMonth) + "/" + tostring(g_UIState.CalYear));
             }
 
             _ApplyEvents(fileCacheEvents, false);
+            g_DataSource = "Cache (file)";
             return true;
             
         } catch {
@@ -646,8 +1142,17 @@ namespace Fetch {
         _InitAndStartFetch(url, isInitial, null);
     }
 
-    void StartFetchCoroutineWithHandler(const string &in url, bool isInitial, FetchSuccessHandler@ handler) {
+    // Background refresh when usable data is already on screen: it must not
+    // flip the footer to "Updating..." on a month switch.
+    void StartFetchCoroutineSilent(const string &in url) {
         if (ShouldDebounce(url)) {
+            _QueueCalendarFetch(url);
+            return;
+        }
+        _InitAndStartFetch(url, false, null, true);
+    }
+
+    void StartFetchCoroutineWithHandler(const string &in url, bool isInitial, FetchSuccessHandler@ handler) {        if (ShouldDebounce(url)) {
             if (!isInitial) {
                 _QueueCalendarFetch(url);
             }
@@ -656,7 +1161,17 @@ namespace Fetch {
         _InitAndStartFetch(url, isInitial, handler);
     }
 
-    void _InitAndStartFetch(const string &in url, bool isInitial, FetchSuccessHandler@ handler) {
+    void _InitAndStartFetch(const string &in url, bool isInitial, FetchSuccessHandler@ handler,
+                            bool silent = false) {
+        // Never start a second request for a URL that is already pending or in
+        // flight. A new request bumps g_FetchRequestID, which makes the running
+        // coroutine discard its own result - repeated auto-refreshes used to
+        // livelock that way and the view kept showing stale cache data forever.
+        if (g_PendingStarts.Exists(url) || g_InFlightRequests.Exists(url)) {
+            if (S_EnableDebug) trace("[Moon] Coalesced duplicate start: " + url);
+            return;
+        }
+
         FetchInternal::g_FetchRequestID++;
         uint requestID = FetchInternal::g_FetchRequestID;
 
@@ -669,6 +1184,7 @@ namespace Fetch {
         args["url"]            = url;
         args["isInitialFetch"] = isInitial;
         args["requestID"]      = requestID;
+        args["silent"]         = silent;
 
         int64 nowMs = int64(Time::Stamp) * 1000;
         g_PendingStarts[url] = true;
@@ -683,13 +1199,15 @@ namespace Fetch {
         g_FetchHandlers.DeleteAll();
     }
 
-    bool UnpackFetchArgs(dictionary@ args, string &out url, bool &out isInitialFetch, uint &out requestID) {
+    bool UnpackFetchArgs(dictionary@ args, string &out url, bool &out isInitialFetch,
+                         uint &out requestID, bool &out silent) {
         if (args is null) return false;
         if (!args.Exists("url") || !args.Exists("requestID")) return false;
 
         url            = string(args["url"]);
         isInitialFetch = args.Exists("isInitialFetch") ? bool(args["isInitialFetch"]) : false;
         requestID      = uint(args["requestID"]);
+        silent         = args.Exists("silent") ? bool(args["silent"]) : false;
         
         return true;
     }
@@ -701,32 +1219,38 @@ namespace Fetch {
 
     void FetchLatestData() {
         if (!S_EnableMoon) return;
-        
-        Time::Info currentTime = Time::Parse(Time::Stamp);
 
-        // Always fetch from the 1st of the current month so we don't miss early phases
-        StartFetchCoroutine(BuildApiUrl(currentTime.Year, currentTime.Month, 1), true);
+        // Always fetch from the 1st of the month currently on screen, so the
+        // periodic poll cannot replace the visible month with a different one.
+        StartFetchCoroutine(GetCurrentCalendarUrl(), true);
     }
 
     void FetchForCalendarView() {
         string url = GetCurrentCalendarUrl();
 
-        // 1. Memory cache is the fastest path for month switching.
+        int year = 0, month = 0;
+        ResolveCalendarMonth(year, month);
+
+        // 1. Deterministic local phases first. They always cover the whole month,
+        // so a blocked API, a partial payload or a stale cache file can never
+        // leave a single day (or a single event) on screen.
+        ApplyLocalPhaseData(year, month);
+
+        // 2. Validated caches may refine the exact timestamps.
         if (_TryApplyMemoryCache(url, true)) {
             return;
         }
 
-        // 2. File cache keeps the UI responsive while network refreshes later.
+        // 3. File cache keeps the UI responsive while network refreshes later.
         if (_TryApplyFileCacheForCurrentMonth(false)) {
-            StartFetchCoroutine(url, false);
+            StartFetchCoroutineSilent(url);
             return;
         }
 
-        // 3. No cache available. Clear view and fetch async.
-        _ClearCurrentCalendarEvents();
-        
+        // 4. Nothing usable cached: the local table above is already on screen,
+        // so only the silent background refresh is left.
         if (S_EnableMoon) {
-            StartFetchCoroutine(url, false);
+            StartFetchCoroutineSilent(url);
         } else {
             g_ApiError = "Network disabled.";
         }
@@ -885,16 +1409,21 @@ namespace Fetch {
         string url;
         bool   isInitialFetch = false;
         uint   requestID      = 0;
+        bool   silent         = false;
 
-        if (!UnpackFetchArgs(args, url, isInitialFetch, requestID)) {
+        if (!UnpackFetchArgs(args, url, isInitialFetch, requestID, silent)) {
             error("[Moon] Invalid args for FetchCoroutine");
             return;
         }
 
         _ClearPendingStart(url);
-        if (!isInitialFetch) g_IsLoading = true;
+        if (!isInitialFetch && !silent) g_IsLoading = true;
 
-        bool isCurrentCalendarRequest = isInitialFetch || url == GetCurrentCalendarUrl();
+        // Only the month currently on screen may update the visible event list.
+        // The old "|| isInitialFetch" let a startup/poll fetch for a different
+        // month overwrite the month the user had already navigated to, leaving
+        // that view empty.
+        bool isCurrentCalendarRequest = (url == GetCurrentCalendarUrl());
         if (!isCurrentCalendarRequest) {
             _FinishFetchState(isInitialFetch);
             _FlushQueuedCalendarFetch();
@@ -959,6 +1488,70 @@ namespace Fetch {
 
         int    httpCode = -1;
         string body     = FetchResponseWithRetries(url, httpCode);
+        if (httpCode == 200) g_DataSource = "USNO";
+
+        // Second source: when the primary API is down or filtered, try
+        // Open-Meteo and convert its phase fractions into the USNO shape.
+        if (httpCode != 200) {
+            string fbUrl = BuildFallbackUrl(g_UIState.CalYear, g_UIState.CalMonth);
+            int fbCode = -1;
+            string fbRaw = FetchFallbackOnce(fbUrl, fbCode);
+            if (fbCode == 200) {
+                string converted = ConvertFallbackBody(fbRaw);
+                if (converted.Length > 0) {
+                    body = converted;
+                    httpCode = 200;
+                    g_DataSource = "Open-Meteo (fallback)";
+                    if (S_EnableDebug) trace("[Moon] Fallback API used: " + fbUrl);
+                }
+            }
+        }
+
+        // Third source: NASA's published phase table (exact UT, 2001-2100).
+        int year = 0, month = 0;
+        ResolveCalendarMonth(year, month);
+        if (httpCode != 200 || body.Length == 0) {
+            int tableCode = -1;
+            string tableRaw = FetchFallbackOnce(FetchInternal::NASA_PHASES_URL, tableCode);
+            if (tableCode == 200) {
+                string tableBody = ConvertNasaTablePage(tableRaw, year, month);
+                if (tableBody.Length > 0) {
+                    body = tableBody;
+                    httpCode = 200;
+                    g_DataSource = "NASA phase table";
+                    g_ApiError = "";
+                    if (S_EnableDebug) trace("[Moon] NASA phase table used for " +
+                                             tostring(year) + "-" + tostring(month));
+                }
+            }
+        }
+
+        // Fourth source: NASA JPL Horizons illuminated fraction, any date.
+        if (httpCode != 200 || body.Length == 0) {
+            string nasaUrl = BuildNasaUrl(year, month);
+            int nasaCode = -1;
+            string nasaRaw = FetchFallbackOnce(nasaUrl, nasaCode);
+            if (nasaCode == 200) {
+                string nasaBody = ConvertNasaBody(nasaRaw);
+                if (nasaBody.Length > 0) {
+                    body = nasaBody;
+                    httpCode = 200;
+                    g_DataSource = "NASA JPL Horizons";
+                    if (S_EnableDebug) trace("[Moon] NASA Horizons used: " + nasaUrl);
+                }
+            }
+        }
+
+        // Both network sources failed or gave no phases: calculate locally.
+        if (httpCode != 200 || body.Length == 0) {
+            Json::Value local = BuildLocalPhaseData(year, month);
+            body = Json::Write(local);
+            httpCode = 200;
+            g_ApiError = "";
+            g_DataSource = "Local calculation (fallback)";
+            if (S_EnableDebug) trace("[Moon] Local phase calculation used for " +
+                                     tostring(year) + "-" + tostring(month));
+        }
 
         // Ignore obsolete responses
         if (requestID != FetchInternal::g_FetchRequestID) {
@@ -1100,6 +1693,26 @@ namespace Fetch {
         array<EventItem@> parsedEvents;
         ParsePhaseData(root, parsedEvents);
 
+        // A payload that does not cover the visible month (short forecast
+        // horizon, trimmed server response) must not shrink the calendar to a
+        // single day: top it up from the deterministic local table instead.
+        int year = 0, month = 0;
+        ResolveCalendarMonth(year, month);
+
+        if (!EventsCoverMonth(parsedEvents, year, month)) {
+            Json::Value localPayload = BuildLocalPhaseData(year, month);
+            array<EventItem@> localEvents;
+            ParsePhaseData(localPayload, localEvents);
+
+            if (EventsCoverMonth(localEvents, year, month)) {
+                if (S_EnableDebug) {
+                    trace("[Moon] Payload too thin for " + tostring(year) + "-" + tostring(month) +
+                          " (" + tostring(int(parsedEvents.Length)) + " events), using local phases");
+                }
+                parsedEvents = localEvents;
+            }
+        }
+
         if (parsedEvents.Length == 0) {
             warn("[Moon] No valid events in API response");
             if (S_EnableNotifications) {
@@ -1182,6 +1795,44 @@ namespace Fetch {
         
         if (S_EnableDebug) {
             trace("[Moon] Calendar fetch: " + g_UIState.CalYear + "-" + g_UIState.CalMonth + " (" + g_Events.Length + " events)");
+        }
+    }
+
+    // Keep the following month's phases available so notifications still work
+    // at month end, when the visible month has no upcoming events left.
+    void RefreshUpcomingMonth() {
+        startnew(FetchUpcomingMonthCoroutine);
+    }
+
+    void FetchUpcomingMonthCoroutine() {
+        int year = 0, month = 0;
+        ResolveCalendarMonth(year, month);
+        int nextYear = year;
+        int nextMonth = month + 1;
+        if (nextMonth > 12) { nextMonth = 1; nextYear++; }
+
+        string body = "";
+        int tableCode = -1;
+        string tableRaw = FetchFallbackOnce(FetchInternal::NASA_PHASES_URL, tableCode);
+        if (tableCode == 200) {
+            body = ConvertNasaTablePage(tableRaw, nextYear, nextMonth);
+        }
+        if (body.Length == 0) {
+            body = Json::Write(BuildLocalPhaseData(nextYear, nextMonth));
+        }
+
+        Json::Value@ root = null;
+        try { @root = Json::Parse(body); } catch { return; }
+        if (root is null) return;
+
+        array<EventItem@> parsed;
+        ParsePhaseData(root, parsed);
+        if (parsed.Length > 0) {
+            g_UpcomingEvents = parsed;
+            if (S_EnableDebug) {
+                trace("[Moon] Upcoming month phases: " + tostring(nextYear) + "-" +
+                      tostring(nextMonth) + " (" + tostring(parsed.Length) + " events)");
+            }
         }
     }
 }
