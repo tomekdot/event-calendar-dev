@@ -4,11 +4,11 @@ All notable changes to this project are documented in this file.
 
 ## 1.3.0 - 2026-12-16
 
-Accurate offline moon phases and instant month switching.
+Switching months is now instant for anything already seen, the grid never shows phases that are corrected a second later, and the offline fallback is computed with a real astronomical algorithm instead of a constant lunar cycle. Old approximate caches are discarded automatically.
 
 ### Changed
 
-- Month and year switching now serves cached data first, so revisiting a month is instant and never flashes an empty grid.
+- Month and year switching serves cached data first, so revisiting a month is instant and never flashes an empty grid.
 - While a month has no cache, the grid stays empty during sync instead of painting approximate phases that were corrected a second later.
 - `Loading events...` only appears when a fetch takes longer than 5 seconds.
 - The About window reads the version from the plugin metadata instead of a hardcoded string.
