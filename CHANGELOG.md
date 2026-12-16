@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## 1.3.0 - 2026-12-16
+
+Accurate offline moon phases and instant month switching.
+
+### Changed
+
+- Month and year switching now serves cached data first, so revisiting a month is instant and never flashes an empty grid.
+- While a month has no cache, the grid stays empty during sync instead of painting approximate phases that were corrected a second later.
+- `Loading events...` only appears when a fetch takes longer than 5 seconds.
+- The About window reads the version from the plugin metadata instead of a hardcoded string.
+
+### Fixed
+
+- The local fallback phase table used a constant 29.53-day cycle and could be off by hours, sometimes a whole day. It now uses Jean Meeus' phase algorithm (Astronomical Algorithms, chapter 49) with the per-phase corrections and planetary perturbations; verified against the authoritative December 2026 phases to the minute.
+- File caches are version 3 now: caches written by the old approximation are rejected and rebuilt.
+
 ## 1.0.0 - 2025-09-11
 
 First public release of the moon-phase calendar for ManiaPlanet 4 / Openplanet.

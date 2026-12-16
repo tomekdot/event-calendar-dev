@@ -105,6 +105,15 @@ string AnimatedStatus(const string &in base) {
     return base + dots;
 }
 
+// The loading text only earns its place when the fetch is actually slow:
+// showing it for a fast request just flashes the window. Five seconds is the
+// threshold the user asked for.
+bool ShowLoadingText() {
+    if (!g_IsLoading || !g_Events.IsEmpty()) return false;
+    if (g_IsLoadingSinceMs <= 0) return true;
+    return (int64(Time::Now) - g_IsLoadingSinceMs) > 5000;
+}
+
 bool ThemedButton(const string &in label, vec2 size) {
     // Classic uses the stock Openplanet colours - push nothing.
     if (ClassicTheme()) return UI::Button(label, size);
@@ -487,7 +496,11 @@ void RenderAboutSupportContent() {
 
     // --- FOOTER ---
     UI::Separator();
-    string version    = "v1.1.0-dev";
+    // Version comes from info.toml through the plugin metadata - never a
+    // hardcoded string that can drift from the real build.
+    string version = "v?";
+    Meta::Plugin@ self = Meta::ExecutingPlugin();
+    if (self !is null) version = "v" + self.Version;
     float  versionW   = UI::MeasureString(version).x + 8.0f;
 
     if (UI::BeginTable("AboutFooterTable", 2)) {
@@ -532,7 +545,7 @@ void RenderCalendarWindow() {
             RenderCalendarHeader();
             UI::Separator();
 
-            if (g_IsLoading && g_Events.IsEmpty()) {
+            if (ShowLoadingText()) {
                 UI::Text("Loading events...");
             } else {
                 RenderCalendarGrid();
@@ -605,7 +618,7 @@ void RenderCalendarWindow() {
         RenderCalendarHeader();
         UI::Separator();
 
-        if (g_IsLoading && g_Events.IsEmpty()) {
+        if (ShowLoadingText()) {
             UI::Text("Loading events...");
         } else {
             RenderCalendarGrid();

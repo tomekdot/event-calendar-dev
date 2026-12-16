@@ -13,11 +13,8 @@ namespace FetchInternal {
     // API Configuration
     // -------------------------------------------------------------------------
     const string API_BASE_URL       = "https://aa.usno.navy.mil/api/moon/phases/date";
-    const string FALLBACK_API_URL   = "https://api.open-meteo.com/v1/forecast";
     const string NASA_API_URL       = "https://ssd.jpl.nasa.gov/api/horizons.api";
     const string NASA_PHASES_URL    = "https://eclipse.gsfc.nasa.gov/phase/phases2001.html";
-    const string FALLBACK_LAT       = "50.0";
-    const string FALLBACK_LON       = "14.0";
     const int    DEFAULT_NUM_PHASES = 5;
     // A month always holds 4-5 primary phases. Fewer events than this, or all
     // of them squeezed onto one day, means the payload is incomplete.
@@ -166,8 +163,10 @@ namespace Fetch {
             arr.Add(item);
         }
         
-        // Add minimal metadata used for expiry checks
+        // Add minimal metadata used for expiry checks. The version gate below
+        // rejects caches written by older builds (USNO-derived, wrong times).
         Json::Value meta = Json::Object();
+        meta["version"]     = 3;
         meta["year"]        = year;
         meta["month"]       = month;
         meta["cachedAt"]    = int64(Time::Stamp) * 1000;
@@ -228,7 +227,15 @@ namespace Fetch {
         }
         
         if (root is null) return false;
-        
+
+        // Reject caches from older builds: version 2 and below may hold times
+        // from the old constant-synodic approximation. Only version >= 3
+        // (Meeus-accurate local table) is trusted.
+        if (!root.HasKey("version") || int(root["version"]) < 3) {
+            if (S_EnableDebug) trace("[Moon] Rejecting legacy cache (old version): " + filepath);
+            return false;
+        }
+
         // Recover cache age from either the current string field or the legacy numeric field.
         int64 cachedAtMs = 0;
 
@@ -456,99 +463,6 @@ namespace Fetch {
         return Helpers::AppendQueryParam(baseUrl + "?date=" + dateStr, "nump", tostring(numPhases));
     }
 
-    // The USNO endpoint is unreachable from some networks. Open-Meteo serves a
-    // daily moon-phase fraction and is used as a last-resort source. The API
-    // only exposes a short horizon, so far-future months may stay unavailable.
-    string BuildFallbackUrl(int year, int month) {
-        if (year < 2000 || month < 1 || month > 12) {
-            Time::Info now = Time::ParseUTC();
-            year = now.Year;
-            month = now.Month;
-        }
-        string dateStr = tostring(year) + "-" + TimeUtils::Two(month) + "-01";
-        string url = FetchInternal::FALLBACK_API_URL +
-            "?latitude=" + FetchInternal::FALLBACK_LAT +
-            "&longitude=" + FetchInternal::FALLBACK_LON +
-            "&daily=moon_phase" +
-            "&start_date=" + dateStr +
-            "&timezone=UTC";
-        return url;
-    }
-
-    int DatePart(const string &in dateStr, int part) {
-        // part: 0 = year, 1 = month, 2 = day. No string.Find* in this build.
-        int start = 0;
-        int seen = 0;
-        for (int i = 0; i < int(dateStr.Length); i++) {
-            if (dateStr.SubStr(uint(i), 1) == "-") {
-                if (seen == part) return Text::ParseInt(dateStr.SubStr(start, int(i) - start));
-                seen++;
-                start = int(i) + 1;
-            }
-        }
-        if (seen == part) return Text::ParseInt(dateStr.SubStr(start));
-        return 0;
-    }
-
-    // Convert Open-Meteo's daily fractions into the phasedata shape the rest
-    // of this module already understands. Four thresholds are derived:
-    // 0.00 new moon, 0.25 first quarter, 0.50 full moon, 0.75 last quarter.
-    string ConvertFallbackBody(const string &in fbBody) {
-        Json::Value@ root;
-        try { @root = Json::Parse(fbBody); } catch { return ""; }
-        if (root is null || !root.HasKey("daily")) return "";
-
-        Json::Value@ daily = root["daily"];
-        if (daily is null || !daily.HasKey("time") || !daily.HasKey("moon_phase")) return "";
-        Json::Value@ times = daily["time"];
-        Json::Value@ phases = daily["moon_phase"];
-        if (times is null || phases is null || times.GetType() != Json::Type::Array ||
-            phases.GetType() != Json::Type::Array || times.Length == 0) return "";
-
-        Json::Value payload = Json::Object();
-        Json::Value rows = Json::Array();
-
-        for (int t = 0; t < 4; t++) {
-            double target = 0.0;
-            string phaseName = "new moon";
-            if (t == 1) { target = 0.25; phaseName = "first quarter"; }
-            else if (t == 2) { target = 0.50; phaseName = "full moon"; }
-            else if (t == 3) { target = 0.75; phaseName = "last quarter"; }
-
-            bool found = false;
-            for (uint i = 1; i < times.Length && i < phases.Length && !found; i++) {
-                double prev = double(phases[i - 1]);
-                double cur  = double(phases[i]);
-                bool crossed = false;
-                if (t == 0) {
-                    crossed = (prev > 0.90 && cur < 0.10);
-                } else {
-                    crossed = (prev < target && cur >= target);
-                }
-                if (!crossed) continue;
-
-                string dateStr = string(times[i]);
-                int Y = DatePart(dateStr, 0);
-                int M = DatePart(dateStr, 1);
-                int D = DatePart(dateStr, 2);
-                if (Y < 2000 || M < 1 || M > 12 || D < 1 || D > 31) continue;
-
-                Json::Value row = Json::Object();
-                row["phase"] = phaseName;
-                row["year"]  = Y;
-                row["month"] = M;
-                row["day"]   = D;
-                row["time"]  = "00:00:00";
-                rows.Add(row);
-                found = true;
-            }
-        }
-
-        if (rows.Length == 0) return "";
-        payload["phasedata"] = rows;
-        return Json::Write(payload);
-    }
-
     // NASA's official phase table (2001-2100) gives exact UT times with no
     // API key and no sampling error. Columns are fixed-width: New Moon @8,
     // First Quarter @26, Full Moon @44, Last Quarter @62.
@@ -628,7 +542,7 @@ namespace Fetch {
 
     // NASA JPL Horizons: illuminated fraction of the Moon, geocentric, with
     // 15-minute steps. Works for any month and needs no API key.
-    string BuildNasaUrl(int year, int month) {
+    string BuildNasaUrl(int year, int month, int targetBody) {
         if (year < 1900 || month < 1 || month > 12) {
             Time::Info now = Time::ParseUTC();
             year = now.Year;
@@ -640,11 +554,21 @@ namespace Fetch {
         string start = tostring(year) + "-" + TimeUtils::Two(month) + "-01";
         string stop  = tostring(nextYear) + "-" + TimeUtils::Two(nextMonth) + "-01";
         return FetchInternal::NASA_API_URL +
-            "?format=json&COMMAND=%27301%27&OBJ_DATA=%27NO%27" +
+            "?format=json&COMMAND=%27" + tostring(targetBody) + "%27&OBJ_DATA=%27NO%27" +
             "&MAKE_EPHEM=%27YES%27&EPHEM_TYPE=%27OBSERVER%27" +
             "&CENTER=%27500%40399%27" +
             "&START_TIME=%27" + start + "%27&STOP_TIME=%27" + stop + "%27" +
-            "&STEP_SIZE=%2715%20m%27&QUANTITIES=%2725%27";
+            "&STEP_SIZE=%2715%20m%27&QUANTITIES=%2731%27&TIME_TYPE=%27UT%27";
+    }
+
+    // AstroPixels publishes 100-year phase tables (2101..2500) in Universal
+    // Time, same fixed-column format as the NASA table. Returns "" when the
+    // requested year is outside that range.
+    string AstroPixelsUrl(int year) {
+        if (year < 2101 || year > 2500) return "";
+        int start = ((year - 2101) / 100) * 100 + 2101;
+        return "https://astropixels.com/ephemeris/phasescat/phases" +
+               tostring(start) + ".html";
     }
 
     int NasaMonthIndex(const string &in abbr) {
@@ -656,27 +580,39 @@ namespace Fetch {
         return 0;
     }
 
-    // Convert the Horizons text table into the phasedata shape used here.
-    // New/full moons are the fraction minimum/maximum; quarters are crossings
-    // of 0.5, interpolated between the two samples.
-    string ConvertNasaBody(const string &in raw) {
+    // Parse a Horizons quantity-31 table (geocentric ecliptic longitude) into
+    // aligned arrays of UTC timestamps and longitudes. Used by the JPL fallback.
+    void ParseEclipticLon(const string &in raw, array<int64> &out times,
+                          array<double> &out lons) {
+        times.Resize(0);
+        lons.Resize(0);
         Json::Value@ root;
-        try { @root = Json::Parse(raw); } catch { return ""; }
-        if (root is null || !root.HasKey("result")) return "";
+        try { @root = Json::Parse(raw); } catch { return; }
+        if (root is null || !root.HasKey("result")) return;
         string text = string(root["result"]);
 
-        array<int64> stamps;
-        array<double> fracs;
         array<string>@ lines = text.Split("\n");
         bool inTable = false;
         for (uint i = 0; i < lines.Length; i++) {
             string line = lines[i];
             if (line.Contains("$$SOE")) { inTable = true; continue; }
             if (line.Contains("$$EOE")) break;
-            if (!inTable || line.Length < 20) continue;
+            if (!inTable) continue;
+            string t = line.Trim();
+            if (t.Length == 0) continue;
 
-            string dateStr = line.SubStr(1, 11).Trim();
-            string timeStr = line.SubStr(13, 5).Trim();
+            array<string> parts;
+            array<string>@ toks = t.Split(" ");
+            for (uint k = 0; k < toks.Length; k++) {
+                if (toks[k].Length > 0) parts.InsertLast(toks[k]);
+            }
+            if (parts.Length < 3) continue;
+
+            string dateStr = parts[0];
+            string timeStr = parts[1];
+            double lon = Text::ParseDouble(parts[2]);
+            if (lon < -360.0 || lon > 360.0) continue;
+
             int Y = Text::ParseInt(dateStr.SubStr(0, 4));
             int M = NasaMonthIndex(dateStr.SubStr(5, 3));
             int D = Text::ParseInt(dateStr.SubStr(9, 2));
@@ -684,67 +620,81 @@ namespace Fetch {
             int mi = Text::ParseInt(timeStr.SubStr(3, 2));
             if (Y < 1900 || M < 1 || D < 1) continue;
 
-            int slash = -1;
-            for (int k = 18; k < int(line.Length); k++) {
-                if (line.SubStr(uint(k), 1) == "/") { slash = k; break; }
+            times.InsertLast(Helpers::StampFromUTC(Y, M, D, h, mi, 0));
+            lons.InsertLast(lon);
+        }
+    }
+
+    // Convert two Horizons ecliptic-longitude tables (Moon and Sun) into the
+    // phasedata shape used here. Phase timing follows the ecliptic longitude
+    // difference, which matches NASA's published phases to the minute.
+    string ConvertNasaJplPhaseData(const string &in moonRaw, const string &in sunRaw) {
+        array<int64> moonTimes;
+        array<double> moonLons;
+        array<int64> sunTimes;
+        array<double> sunLons;
+        ParseEclipticLon(moonRaw, moonTimes, moonLons);
+        ParseEclipticLon(sunRaw, sunTimes, sunLons);
+
+        if (moonTimes.Length < 8 || sunTimes.Length < 8) return "";
+        uint n = moonTimes.Length < sunTimes.Length ? moonTimes.Length : sunTimes.Length;
+
+        array<int64> evtTimes;
+        array<string> evtNames;
+        for (uint i = 1; i < n; i++) {
+            double phPrev = moonLons[i - 1] - sunLons[i - 1];
+            while (phPrev > 180.0) phPrev -= 360.0;
+            while (phPrev < -180.0) phPrev += 360.0;
+            double phPrev0 = phPrev < 0.0 ? phPrev + 360.0 : phPrev;
+
+            double phCurr = moonLons[i] - sunLons[i];
+            while (phCurr > 180.0) phCurr -= 360.0;
+            while (phCurr < -180.0) phCurr += 360.0;
+            double phCurr0 = phCurr < 0.0 ? phCurr + 360.0 : phCurr;
+
+            // New Moon: the longitude difference wraps through 0/360.
+            bool wrapped = (phCurr0 - phPrev0) < -180.0;
+            if (wrapped) {
+                double span = phCurr0 + 360.0 - phPrev0;
+                if (span > 0.000001) {
+                    double frac = (360.0 - phPrev0) / span;
+                    int64 stamp = moonTimes[i - 1] + int64(frac * double(moonTimes[i] - moonTimes[i - 1]));
+                    evtTimes.InsertLast(stamp);
+                    evtNames.InsertLast("new moon");
+                }
+            } else {
+                array<double> targets = { 90.0, 180.0, 270.0 };
+                array<string> names = { "first quarter", "full moon", "last quarter" };
+                for (uint ti = 0; ti < targets.Length; ti++) {
+                    double t0 = targets[ti];
+                    if ((phPrev0 - t0) * (phCurr0 - t0) <= 0.0) {
+                        double span = phCurr0 - phPrev0;
+                        if (span > 0.000001 || span < -0.000001) {
+                            double frac = (t0 - phPrev0) / span;
+                            int64 stamp = moonTimes[i - 1] + int64(frac * double(moonTimes[i] - moonTimes[i - 1]));
+                            evtTimes.InsertLast(stamp);
+                            evtNames.InsertLast(names[ti]);
+                        }
+                    }
+                }
             }
-            if (slash < 0) continue;
-            // Horizons prints MN_Illu% (0..100), not a 0..1 fraction.
-            double frac = Text::ParseDouble(line.SubStr(slash + 1).Trim()) / 100.0;
-            if (frac < 0.0 || frac > 1.0) continue;
-
-            stamps.InsertLast(Helpers::StampFromUTC(Y, M, D, h, mi, 0));
-            fracs.InsertLast(frac);
-        }
-        if (stamps.Length < 8) return "";
-
-        int minIdx = 0, maxIdx = 0;
-        for (uint i = 1; i < fracs.Length; i++) {
-            if (fracs[i] < fracs[minIdx]) minIdx = int(i);
-            if (fracs[i] > fracs[maxIdx]) maxIdx = int(i);
         }
 
-        // Quarter crossings: collect every one in the month (a month can start
-        // and end with a last quarter, as December 2026 does).
-        array<int64> qStamps;
-        array<string> qNames;
-        for (uint i = 1; i < fracs.Length; i++) {
-            bool rising = (fracs[i - 1] < 0.5 && fracs[i] >= 0.5);
-            bool falling = (fracs[i - 1] > 0.5 && fracs[i] <= 0.5);
-            if (!rising && !falling) continue;
-            double d0 = 0.5 - fracs[i - 1];
-            double span = fracs[i] - fracs[i - 1];
-            int64 stamp = stamps[i - 1];
-            if (span > 0.000001) {
-                stamp += int64((d0 / span) * double(stamps[i] - stamps[i - 1]));
-            }
-            qStamps.InsertLast(stamp);
-            qNames.InsertLast(rising ? "first quarter" : "last quarter");
-        }
-
-        // Every phase with its UTC instant; sort chronologically.
-        array<int64> allStamps;
-        array<string> allNames;
-        allStamps.InsertLast(stamps[minIdx]); allNames.InsertLast("new moon");
-        allStamps.InsertLast(stamps[maxIdx]); allNames.InsertLast("full moon");
-        for (uint i = 0; i < qStamps.Length; i++) {
-            allStamps.InsertLast(qStamps[i]);
-            allNames.InsertLast(qNames[i]);
-        }
-        for (uint i = 1; i < allStamps.Length; i++) {
-            for (uint j = i; j > 0 && allStamps[j] < allStamps[j - 1]; j--) {
-                int64 ts = allStamps[j]; allStamps[j] = allStamps[j - 1]; allStamps[j - 1] = ts;
-                string nm = allNames[j]; allNames[j] = allNames[j - 1]; allNames[j - 1] = nm;
+        // Sort chronologically.
+        for (uint i = 1; i < evtTimes.Length; i++) {
+            for (uint j = i; j > 0 && evtTimes[j] < evtTimes[j - 1]; j--) {
+                int64 ts = evtTimes[j]; evtTimes[j] = evtTimes[j - 1]; evtTimes[j - 1] = ts;
+                string nm = evtNames[j]; evtNames[j] = evtNames[j - 1]; evtNames[j - 1] = nm;
             }
         }
 
         Json::Value payload = Json::Object();
         Json::Value rows = Json::Array();
-        for (uint i = 0; i < allStamps.Length; i++) {
+        for (uint i = 0; i < evtTimes.Length; i++) {
             int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
-            TimeUtils::UtcYMDHMSFromMs(allStamps[i] * 1000, Y, M, D, h, mi, s);
+            TimeUtils::UtcYMDHMSFromMs(evtTimes[i] * 1000, Y, M, D, h, mi, s);
             Json::Value row = Json::Object();
-            row["phase"] = allNames[i];
+            row["phase"] = evtNames[i];
             row["year"]  = Y;
             row["month"] = M;
             row["day"]   = D;
@@ -760,10 +710,93 @@ namespace Fetch {
     // Last resort: compute the four primary phases locally from a known new
     // moon reference. This needs no network and works for any month, so a
     // blocked USNO endpoint can never leave the calendar empty.
-    Json::Value BuildLocalPhaseData(int year, int month) {
-        const double NEW_MOON_REF = 947182440.0;           // 2000-01-06 18:14 UTC
-        const double SYNODIC_SEC  = 29.530588853 * 86400.0;
+    // Meeus, Astronomical Algorithms ch. 49: time of a moon phase as a Julian
+    // Ephemeris Day. k is an integer for a new moon and carries .25 / .5 / .75
+    // for first quarter, full moon and last quarter. Accurate to about a
+    // minute for 1900-2100 and good enough for centuries around it - far
+    // better than the old constant-synodic table, and it needs no network.
+    double _Msin(double x) { return double(Math::Sin(float(x))); }
+    double _Mcos(double x) { return double(Math::Cos(float(x))); }
 
+    double MeeusPhaseJde(double k) {
+        const double D2R = 3.141592653589793 / 180.0;
+        double T  = k / 1236.85;
+        double T2 = T * T;
+        double T3 = T2 * T;
+        double T4 = T3 * T;
+        double jde = 2451550.09766 + 29.530588861 * k + 0.00015437 * T2
+                   - 0.000000150 * T3 + 0.00000000073 * T4;
+        double E  = 1.0 - 0.002516 * T - 0.0000074 * T2;
+        double M  = (2.5534 + 29.10535670 * k - 0.0000014 * T2 - 0.00000011 * T3) * D2R;
+        double M1 = (201.5643 + 385.81693528 * k + 0.0107582 * T2
+                     + 0.00001238 * T3 - 0.000000058 * T4) * D2R;
+        double F  = (160.7108 + 390.67050284 * k - 0.0016118 * T2
+                     - 0.00000227 * T3 + 0.000000011 * T4) * D2R;
+        double O  = (124.7746 - 1.56375588 * k + 0.0020672 * T2 + 0.00000215 * T3) * D2R;
+
+        double frac = k - Math::Floor(float(k));
+        double corr = 0.0;
+        if (frac < 0.01) {
+            corr = -0.40720 * _Msin(M1) + 0.17241 * E * _Msin(M) + 0.01608 * _Msin(2.0 * M1)
+                 + 0.01039 * _Msin(2.0 * F) + 0.00739 * E * _Msin(M1 - M) - 0.00514 * E * _Msin(M1 + M)
+                 + 0.00208 * E * E * _Msin(2.0 * M) - 0.00111 * _Msin(M1 - 2.0 * F) - 0.00057 * _Msin(M1 + 2.0 * F)
+                 + 0.00056 * E * _Msin(2.0 * M1 + M) - 0.00042 * _Msin(3.0 * M1) + 0.00042 * E * _Msin(M + 2.0 * F)
+                 + 0.00038 * E * _Msin(M - 2.0 * F) - 0.00024 * E * _Msin(2.0 * M1 - M) - 0.00017 * _Msin(O)
+                 - 0.00007 * _Msin(M1 + 2.0 * M) + 0.00004 * _Msin(2.0 * M1 - 2.0 * F) + 0.00004 * _Msin(3.0 * M)
+                 + 0.00003 * _Msin(M1 + M - 2.0 * F) + 0.00003 * _Msin(2.0 * M1 + 2.0 * F)
+                 - 0.00003 * _Msin(M1 + M + 2.0 * F) + 0.00003 * _Msin(M1 - M + 2.0 * F)
+                 - 0.00002 * _Msin(M1 - M - 2.0 * F) - 0.00002 * _Msin(3.0 * M1 + M) + 0.00002 * _Msin(4.0 * M1);
+        } else if (frac > 0.49 && frac < 0.51) {
+            corr = -0.40614 * _Msin(M1) + 0.17302 * E * _Msin(M) + 0.01614 * _Msin(2.0 * M1)
+                 + 0.01043 * _Msin(2.0 * F) + 0.00734 * E * _Msin(M1 - M) - 0.00515 * E * _Msin(M1 + M)
+                 + 0.00209 * E * E * _Msin(2.0 * M) - 0.00111 * _Msin(M1 - 2.0 * F) - 0.00057 * _Msin(M1 + 2.0 * F)
+                 + 0.00056 * E * _Msin(2.0 * M1 + M) - 0.00042 * _Msin(3.0 * M1) + 0.00042 * E * _Msin(M + 2.0 * F)
+                 + 0.00038 * E * _Msin(M - 2.0 * F) - 0.00024 * E * _Msin(2.0 * M1 - M) - 0.00017 * _Msin(O)
+                 - 0.00007 * _Msin(M1 + 2.0 * M) + 0.00004 * _Msin(2.0 * M1 - 2.0 * F) + 0.00004 * _Msin(3.0 * M)
+                 + 0.00003 * _Msin(M1 + M - 2.0 * F) + 0.00003 * _Msin(2.0 * M1 + 2.0 * F)
+                 - 0.00003 * _Msin(M1 + M + 2.0 * F) + 0.00003 * _Msin(M1 - M + 2.0 * F)
+                 - 0.00002 * _Msin(M1 - M - 2.0 * F) - 0.00002 * _Msin(3.0 * M1 + M) + 0.00002 * _Msin(4.0 * M1);
+        } else {
+            corr = -0.62801 * _Msin(M1) + 0.17172 * E * _Msin(M) - 0.01183 * E * _Msin(M1 + M)
+                 + 0.00862 * _Msin(2.0 * M1) + 0.00804 * _Msin(2.0 * F) + 0.00454 * E * _Msin(M1 - M)
+                 + 0.00204 * E * E * _Msin(2.0 * M) - 0.00180 * _Msin(M1 - 2.0 * F) - 0.00070 * _Msin(M1 + 2.0 * F)
+                 - 0.00040 * _Msin(3.0 * M1) - 0.00034 * E * _Msin(2.0 * M1 - M) + 0.00032 * E * _Msin(M + 2.0 * F)
+                 + 0.00032 * E * _Msin(M - 2.0 * F) - 0.00028 * E * E * _Msin(M1 + 2.0 * M)
+                 + 0.00027 * E * _Msin(2.0 * M1 + M) - 0.00017 * _Msin(O) - 0.00005 * _Msin(M1 - M - 2.0 * F)
+                 + 0.00004 * _Msin(2.0 * M1 + 2.0 * F) - 0.00004 * _Msin(M1 + M + 2.0 * F)
+                 + 0.00004 * _Msin(M1 - 2.0 * M) + 0.00003 * _Msin(M1 + M - 2.0 * F) + 0.00003 * _Msin(3.0 * M)
+                 + 0.00002 * _Msin(2.0 * M1 - 2.0 * F) + 0.00002 * _Msin(M1 - M + 2.0 * F)
+                 - 0.00002 * _Msin(3.0 * M1 + M);
+            double W = 0.00306 - 0.00038 * E * _Mcos(M) + 0.00026 * _Mcos(M1)
+                     - 0.00002 * _Mcos(M1 - M) + 0.00002 * _Mcos(M1 + M) + 0.00002 * _Mcos(2.0 * F);
+            corr += (frac < 0.49) ? W : -W;
+        }
+        jde += corr;
+
+        // Planetary perturbations (Meeus 49.3).
+        double A1  = 299.77 + 0.107408 * k - 0.009173 * T2;
+        double A2  = 251.88 + 0.016321 * k;
+        double A3  = 251.83 + 26.651886 * k;
+        double A4  = 349.42 + 36.412478 * k;
+        double A5  = 84.66 + 18.206239 * k;
+        double A6  = 141.74 + 53.303771 * k;
+        double A7  = 207.14 + 2.453732 * k;
+        double A8  = 154.84 + 7.306860 * k;
+        double A9  = 34.52 + 27.261239 * k;
+        double A10 = 207.19 + 0.121824 * k;
+        double A11 = 291.34 + 1.844379 * k;
+        double A12 = 161.72 + 24.198154 * k;
+        double A13 = 239.56 + 25.513099 * k;
+        double A14 = 331.55 + 3.592518 * k;
+        jde += 0.000325 * _Msin(A1) + 0.000165 * _Msin(A2) + 0.000164 * _Msin(A3)
+             + 0.000126 * _Msin(A4) + 0.000110 * _Msin(A5) + 0.000062 * _Msin(A6)
+             + 0.000060 * _Msin(A7) + 0.000056 * _Msin(A8) + 0.000047 * _Msin(A9)
+             + 0.000042 * _Msin(A10) + 0.000040 * _Msin(A11) + 0.000037 * _Msin(A12)
+             + 0.000035 * _Msin(A13) + 0.000023 * _Msin(A14);
+        return jde;
+    }
+
+    Json::Value BuildLocalPhaseData(int year, int month) {
         // Never return an empty table for the month the UI asked for: an
         // uninitialised UI state (0/0) resolves to the current UTC month.
         if (year < 2000 || month < 1 || month > 12) {
@@ -804,35 +837,41 @@ namespace Fetch {
         double monthStart = double(Helpers::StampFromUTC(year, month, 1, 0, 0, 0));
         double nextStart  = double(Helpers::StampFromUTC(nextYear, nextMonth, 1, 0, 0, 0));
 
-        int firstCycle = int(Math::Floor((monthStart - NEW_MOON_REF) / SYNODIC_SEC)) - 1;
+        // TT runs ahead of UT; a rough Delta-T is enough for a fallback table.
+        double dy = double(year) - 2000.0;
+        double deltaT = year <= 2050 ? 62.92 + 0.32217 * dy + 0.005589 * dy * dy
+                                     : 93.0 + 0.8 * (double(year) - 2050.0);
+
+        // Walk the quarter-phase steps around this month and keep the ones
+        // that land inside it. k is an integer at a new moon, +0.25 first
+        // quarter, +0.5 full moon, +0.75 last quarter.
+        int base = int(Math::Floor(float((double(year) - 2000.0) * 12.3685)));
         dictionary seen;
+        for (int j = -4; j <= 8; j++) {
+            double k = double(base) + double(j) * 0.25;
+            double stamp = (MeeusPhaseJde(k) - 2440587.5) * 86400.0 - deltaT;
+            if (stamp < monthStart || stamp >= nextStart) continue;
 
-        for (int k = firstCycle; k <= firstCycle + 4; k++) {
-            double cycleStart = NEW_MOON_REF + double(k) * SYNODIC_SEC;
-            for (int t = 0; t < 4; t++) {
-                double stamp = cycleStart + double(t) * SYNODIC_SEC / 4.0;
-                if (stamp < monthStart || stamp >= nextStart) continue;
+            int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
+            TimeUtils::UtcYMDHMSFromMs(int64(stamp * 1000.0), Y, M, D, h, mi, s);
 
-                int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
-                TimeUtils::UtcYMDHMSFromMs(int64(stamp * 1000.0), Y, M, D, h, mi, s);
+            int t = ((j % 4) + 4) % 4;
+            string phaseName = "new moon";
+            if (t == 1) phaseName = "first quarter";
+            else if (t == 2) phaseName = "full moon";
+            else if (t == 3) phaseName = "last quarter";
 
-                string phaseName = "new moon";
-                if (t == 1) phaseName = "first quarter";
-                else if (t == 2) phaseName = "full moon";
-                else if (t == 3) phaseName = "last quarter";
+            string key = phaseName + "-" + tostring(Y) + "-" + tostring(M) + "-" + tostring(D);
+            if (seen.Exists(key)) continue;
+            seen[key] = true;
 
-                string key = phaseName + "-" + tostring(Y) + "-" + tostring(M) + "-" + tostring(D);
-                if (seen.Exists(key)) continue;
-                seen[key] = true;
-
-                Json::Value row = Json::Object();
-                row["phase"] = phaseName;
-                row["year"]  = Y;
-                row["month"] = M;
-                row["day"]   = D;
-                row["time"]  = TimeUtils::Two(h) + ":" + TimeUtils::Two(mi) + ":" + TimeUtils::Two(s);
-                rows.Add(row);
-            }
+            Json::Value row = Json::Object();
+            row["phase"] = phaseName;
+            row["year"]  = Y;
+            row["month"] = M;
+            row["day"]   = D;
+            row["time"]  = TimeUtils::Two(h) + ":" + TimeUtils::Two(mi) + ":" + TimeUtils::Two(s);
+            rows.Add(row);
         }
 
         payload["phasedata"] = rows;
@@ -968,6 +1007,7 @@ namespace Fetch {
     void _FinishFetchState(bool isInitialFetch) {
         // Always clear the spinner when a fetch attempt ends, initial or not.
         g_IsLoading = false;
+        g_IsLoadingSinceMs = 0;
     }
 
     void _ClearPendingStart(const string &in url) {
@@ -1231,24 +1271,28 @@ namespace Fetch {
         int year = 0, month = 0;
         ResolveCalendarMonth(year, month);
 
-        // 1. Deterministic local phases first. They always cover the whole month,
-        // so a blocked API, a partial payload or a stale cache file can never
-        // leave a single day (or a single event) on screen.
-        ApplyLocalPhaseData(year, month);
+        bool monthChanged = (year != g_LastFetchedYear || month != g_LastFetchedMonth);
 
-        // 2. Validated caches may refine the exact timestamps.
+        // 1. Cached data for the selected month first. A revisited month is
+        // served instantly from memory or file cache - no "Loading events..."
+        // flash and no network round trip while a fresh fetch is not needed.
         if (_TryApplyMemoryCache(url, true)) {
             return;
         }
-
-        // 3. File cache keeps the UI responsive while network refreshes later.
         if (_TryApplyFileCacheForCurrentMonth(false)) {
             StartFetchCoroutineSilent(url);
             return;
         }
 
-        // 4. Nothing usable cached: the local table above is already on screen,
-        // so only the silent background refresh is left.
+        // 2. Nothing cached: show nothing while the fetch runs. Painting the
+        // approximate local table first only to correct it a second later
+        // looked broken, and the user asked for an empty state during sync.
+        // The local table stays a last resort for a total network failure.
+        if (monthChanged) {
+            _ClearCurrentCalendarEvents();
+        }
+
+        // 3. Background refresh (or an explicit error when the network is off).
         if (S_EnableMoon) {
             StartFetchCoroutineSilent(url);
         } else {
@@ -1417,7 +1461,10 @@ namespace Fetch {
         }
 
         _ClearPendingStart(url);
-        if (!isInitialFetch && !silent) g_IsLoading = true;
+        if (!isInitialFetch && !silent) {
+            g_IsLoading = true;
+            g_IsLoadingSinceMs = int64(Time::Now);
+        }
 
         // Only the month currently on screen may update the visible event list.
         // The old "|| isInitialFetch" let a startup/poll fetch for a different
@@ -1490,24 +1537,7 @@ namespace Fetch {
         string body     = FetchResponseWithRetries(url, httpCode);
         if (httpCode == 200) g_DataSource = "USNO";
 
-        // Second source: when the primary API is down or filtered, try
-        // Open-Meteo and convert its phase fractions into the USNO shape.
-        if (httpCode != 200) {
-            string fbUrl = BuildFallbackUrl(g_UIState.CalYear, g_UIState.CalMonth);
-            int fbCode = -1;
-            string fbRaw = FetchFallbackOnce(fbUrl, fbCode);
-            if (fbCode == 200) {
-                string converted = ConvertFallbackBody(fbRaw);
-                if (converted.Length > 0) {
-                    body = converted;
-                    httpCode = 200;
-                    g_DataSource = "Open-Meteo (fallback)";
-                    if (S_EnableDebug) trace("[Moon] Fallback API used: " + fbUrl);
-                }
-            }
-        }
-
-        // Third source: NASA's published phase table (exact UT, 2001-2100).
+        // Second source: NASA's published phase table (exact UT, 2001-2100).
         int year = 0, month = 0;
         ResolveCalendarMonth(year, month);
         if (httpCode != 200 || body.Length == 0) {
@@ -1526,18 +1556,46 @@ namespace Fetch {
             }
         }
 
-        // Fourth source: NASA JPL Horizons illuminated fraction, any date.
+        // AstroPixels (Fred Espenak) publishes the same fixed-column table in
+        // Universal Time for 2101-2500, so it is preferred over JPL for those
+        // years.
         if (httpCode != 200 || body.Length == 0) {
-            string nasaUrl = BuildNasaUrl(year, month);
-            int nasaCode = -1;
-            string nasaRaw = FetchFallbackOnce(nasaUrl, nasaCode);
-            if (nasaCode == 200) {
-                string nasaBody = ConvertNasaBody(nasaRaw);
+            string astroUrl = AstroPixelsUrl(year);
+            if (astroUrl.Length > 0) {
+                int astroCode = -1;
+                string astroRaw = FetchFallbackOnce(astroUrl, astroCode);
+                if (astroCode == 200) {
+                    string astroBody = ConvertNasaTablePage(astroRaw, year, month);
+                    if (astroBody.Length > 0) {
+                        body = astroBody;
+                        httpCode = 200;
+                        g_DataSource = "AstroPixels";
+                        g_ApiError = "";
+                        if (S_EnableDebug) trace("[Moon] AstroPixels used for " +
+                                                 tostring(year) + "-" + tostring(month));
+                    }
+                }
+            }
+        }
+
+        // Fourth source: NASA JPL Horizons ecliptic longitudes, any date.
+        // The phase is derived from the Moon/Sun longitude difference, which
+        // matches NASA's published phases to the minute (unlike the
+        // illuminated-fraction column, whose flat extrema drift by ~20 min).
+        if (httpCode != 200 || body.Length == 0) {
+            string moonUrl = BuildNasaUrl(year, month, 301);
+            string sunUrl  = BuildNasaUrl(year, month, 10);
+            int moonCode = -1;
+            int sunCode  = -1;
+            string moonRaw = FetchFallbackOnce(moonUrl, moonCode);
+            string sunRaw  = FetchFallbackOnce(sunUrl, sunCode);
+            if (moonCode == 200 && sunCode == 200) {
+                string nasaBody = ConvertNasaJplPhaseData(moonRaw, sunRaw);
                 if (nasaBody.Length > 0) {
                     body = nasaBody;
                     httpCode = 200;
                     g_DataSource = "NASA JPL Horizons";
-                    if (S_EnableDebug) trace("[Moon] NASA Horizons used: " + nasaUrl);
+                    if (S_EnableDebug) trace("[Moon] NASA Horizons used: " + moonUrl);
                 }
             }
         }

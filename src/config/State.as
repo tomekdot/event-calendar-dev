@@ -39,6 +39,9 @@ array<EventItem@> g_Events = array<EventItem@>();
 
 // A flag that indicates whether a network request for calendar data is currently in progress. Used to display "Loading..." indicators.
 bool   g_IsLoading                 = false;
+// When g_IsLoading was set (Time::Now, ms). The "Loading events..." text is
+// only shown after a short delay, so a fast fetch never flashes it.
+int64  g_IsLoadingSinceMs          = 0;
 // Stores the year of the last successful calendar data fetch. Used to prevent unnecessary API calls.
 int    g_LastFetchedYear           = 0;
 // Stores the month of the last successful calendar data fetch. Used to prevent unnecessary API calls.
