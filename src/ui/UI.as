@@ -28,8 +28,8 @@ void RenderMenuMain() {
 }
 
 /*
- * Theme helpers. The GoalAdvent theme uses the same dark shell and light text
- * as the main dashboard; moon-phase colours stay exactly as they are.
+ * Theme helpers. The Obsidian theme uses the same matte carbon shell and light
+ * text as the GoalAdvent 2026 dashboard; moon-phase colours stay as they are.
  */
 bool GalaxyTheme() {
     return S_Theme == ETheme::Galaxy;
@@ -39,7 +39,7 @@ bool ClassicTheme() {
     return S_Theme == ETheme::Classic;
 }
 
-bool GoalTheme() {
+bool ObsidianTheme() {
     return !ClassicTheme() && !GalaxyTheme();
 }
 
@@ -57,21 +57,21 @@ float GlassAlpha() {
     return a;
 }
 
-// GoalAdvent keeps its original dark card palette regardless of the button
-// colour setting - that setting is dedicated to the Galaxy glass look.
-vec4 GoalBase()    { return vec4(0.11, 0.11, 0.14, 1.0); }
-vec4 GoalHover()   { return vec4(0.17, 0.17, 0.21, 1.0); }
-vec4 GoalActive()  { return vec4(0.21, 0.21, 0.26, 1.0); }
+// Obsidian keeps its matte carbon card palette regardless of the button colour
+// setting - that setting is dedicated to the Galaxy glass look.
+vec4 ObsidianBase()   { return vec4(0.11, 0.11, 0.14, 1.0); }
+vec4 ObsidianHover()  { return vec4(0.17, 0.17, 0.21, 1.0); }
+vec4 ObsidianActive() { return vec4(0.21, 0.21, 0.26, 1.0); }
 
 vec4 ButtonBase() {
-    if (GoalTheme()) return GoalBase();
+    if (ObsidianTheme()) return ObsidianBase();
     vec4 c = S_ButtonColour;
     if (GalaxyTheme()) c.w = ButtonAlpha();
     return c;
 }
 
 vec4 ButtonHover() {
-    if (GoalTheme()) return GoalHover();
+    if (ObsidianTheme()) return ObsidianHover();
     if (GalaxyTheme()) {
         // Galaxy reuses the configured button colour for hover and active,
         // keeping only the frosted alpha instead of the separate palette.
@@ -83,7 +83,7 @@ vec4 ButtonHover() {
 }
 
 vec4 ButtonActive() {
-    if (GoalTheme()) return GoalActive();
+    if (ObsidianTheme()) return ObsidianActive();
     if (GalaxyTheme()) {
         vec4 c = S_ButtonColour;
         c.w = ButtonAlpha() + 0.10f;
@@ -228,8 +228,7 @@ void RenderCalendarHeader() {
  * Renders the main grid of days for the currently selected month.
  */
 void RenderCalendarGrid() {
-    // No table borders: the default ImGui/GoalAdvent table border colour is a
-    // bright blue stripe in this build. Day buttons carry their own outlines.
+    // No table borders: the default ImGui table border colour is a bright blue stripe in this build. Day buttons carry their own outlines.
     if (!UI::BeginTable("CalendarGrid", 7, UI::TableFlags::None)) return;
 
     auto  fp      = UI::GetStyleVarVec2(UI::StyleVar::FramePadding);
@@ -347,7 +346,7 @@ void RenderCalendarFooter() {
         string label = g_Events.IsEmpty() ? "Updating" : "Refreshing";
         UI::Text(Icons::Refresh + " " + AnimatedStatus(label));
     } else if (isDataOutdated) {
-        UI::TextDisabled(Icons::ClockO + " Pending Sync...");
+        UI::TextDisabled(Icons::ClockO + " " + AnimatedStatus("Pending Sync"));
     } else {
         UI::TextDisabled(Icons::Check + " Up to date");
     }
@@ -583,23 +582,42 @@ void RenderCalendarWindow() {
     UI::SetNextWindowSize(int(winSize.x), int(winSize.y), customMode ? UI::Cond::Always : UI::Cond::FirstUseEver);
 
     int themePushes = 0;
+    vec4 titleCol = vec4(0.0, 0.0, 0.0, 0.0);
     if (GalaxyTheme()) {
-        UI::PushStyleColor(UI::Col::WindowBg, vec4(0.055, 0.055, 0.067, GlassAlpha()));
+        titleCol = vec4(0.055, 0.055, 0.067, GlassAlpha());
+        UI::PushStyleColor(UI::Col::WindowBg, titleCol);
         UI::PushStyleColor(UI::Col::ChildBg, vec4(0.0, 0.0, 0.0, 0.16));
         UI::PushStyleColor(UI::Col::FrameBg, vec4(1.0, 1.0, 1.0, 0.08));
         UI::PushStyleColor(UI::Col::Border, vec4(1.0, 1.0, 1.0, 0.12));
         UI::PushStyleColor(UI::Col::Text, vec4(1.0, 1.0, 1.0, 0.96));
         UI::PushStyleColor(UI::Col::TextDisabled, vec4(1.0, 1.0, 1.0, 0.65));
         themePushes = 6;
-    } else if (GoalTheme()) {
-        UI::PushStyleColor(UI::Col::WindowBg, vec4(0.055, 0.055, 0.067, 0.98));
+    } else if (ObsidianTheme()) {
+        titleCol = vec4(0.055, 0.055, 0.067, 0.98);
+        UI::PushStyleColor(UI::Col::WindowBg, titleCol);
         UI::PushStyleColor(UI::Col::ChildBg, vec4(0.082, 0.082, 0.102, 1.0));
         UI::PushStyleColor(UI::Col::Text, vec4(0.92, 0.92, 0.95, 1.0));
         UI::PushStyleColor(UI::Col::TextDisabled, vec4(0.62, 0.62, 0.68, 1.0));
         themePushes = 4;
     }
 
-    if (UI::Begin("Moon Phase Calendar", g_UIState.ShowCalendarWindow)) {
+    // Same flat title bar as Map Search and GoalAdvent 2026: FramePadding (8, 4)
+    // gives the identical title height, no outline, no collapse arrow, and
+    // the title band is painted in the window colour (no separate strip).
+    // The content padding is restored right after Begin, where the title
+    // height has already been latched.
+    vec2 prevFramePad = UI::GetStyleVarVec2(UI::StyleVar::FramePadding);
+    UI::PushStyleVar(UI::StyleVar::FramePadding, vec2(prevFramePad.x, 4.0f));
+    UI::PushStyleVar(UI::StyleVar::WindowBorderSize, 0.0f);
+    if (themePushes > 0) {
+        UI::PushStyleColor(UI::Col::TitleBg, titleCol);
+        UI::PushStyleColor(UI::Col::TitleBgActive, titleCol);
+        UI::PushStyleColor(UI::Col::TitleBgCollapsed, titleCol);
+    }
+
+    if (UI::Begin("Moon Phase Calendar", g_UIState.ShowCalendarWindow,
+                  UI::WindowFlags::NoCollapse)) {
+        UI::PushStyleVar(UI::StyleVar::FramePadding, prevFramePad);
         UI::PushFontSize(16.0f * fontScale);
         auto  fp           = UI::GetStyleVarVec2(UI::StyleVar::FramePadding);
         auto  spacing      = UI::GetStyleVarVec2(UI::StyleVar::ItemSpacing);
@@ -641,8 +659,11 @@ void RenderCalendarWindow() {
             RenderCalendarFooter();
         }
         UI::PopFontSize();
+        UI::PopStyleVar();
     }
     UI::End();
+    if (themePushes > 0) UI::PopStyleColor(3);
+    UI::PopStyleVar(2);
     if (themePushes > 0) UI::PopStyleColor(themePushes);
 }
 

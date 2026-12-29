@@ -467,10 +467,11 @@ namespace Fetch {
     // API key and no sampling error. Columns are fixed-width: New Moon @8,
     // First Quarter @26, Full Moon @44, Last Quarter @62.
     string ConvertNasaTablePage(const string &in raw, int year, int month) {
-        if (year < 2001 || year > 2100 || month < 1 || month > 12) return "";
+        // NASA publishes 2001-2100, AstroPixels continues the same table for
+        // 2101-2500. Both are fixed-column flowing tables in Universal Time.
+        if (year < 2001 || year > 2500 || month < 1 || month > 12) return "";
 
         array<int64> stamps;
-        array<string> names;
         array<string>@ lines = raw.Split("\n");
         bool inYear = false;
         for (uint li = 0; li < lines.Length; li++) {
@@ -488,7 +489,6 @@ namespace Fetch {
             if (line.Contains("Year ") || line.Contains("Phases of the Moon")) continue;
 
             array<int> cols = { 8, 26, 44, 62 };
-            array<string> phaseNames = { "new moon", "first quarter", "full moon", "last quarter" };
             for (int c = 0; c < 4; c++) {
                 if (cols[c] + 13 > int(line.Length)) continue;
                 string cell = line.SubStr(cols[c], 13).Trim();
@@ -511,15 +511,39 @@ namespace Fetch {
                 int h = Text::ParseInt(tm.SubStr(0, 2));
                 int mi = Text::ParseInt(tm.SubStr(3, 2));
                 stamps.InsertLast(Helpers::StampFromUTC(year, m, d, h, mi, 0));
-                names.InsertLast(phaseNames[c]);
             }
         }
 
         if (stamps.Length < 4) return "";
+
+        // The published tables flow continuously: a column is not a fixed
+        // phase type (the first row of a year carries the tail of the sequence
+        // and the year label takes cells). Label each timestamp by the nearest
+        // locally computed phase instead - the two agree to the minute.
+        array<int64> localTimes;
+        array<string> localNames;
+        LocalPhaseList(year, month, localTimes, localNames);
+        array<string> labels;
+        labels.Resize(stamps.Length);
+        for (uint i = 0; i < stamps.Length; i++) {
+            string bestName = "new moon";
+            int64 bestDiff = -1;
+            int64 stampMs = stamps[i] * 1000;
+            for (uint j = 0; j < localTimes.Length; j++) {
+                int64 diff = localTimes[j] - stampMs;
+                if (diff < 0) diff = -diff;
+                if (bestDiff < 0 || diff < bestDiff) {
+                    bestDiff = diff;
+                    bestName = localNames[j];
+                }
+            }
+            labels[i] = bestName;
+        }
+
         for (uint i = 1; i < stamps.Length; i++) {
             for (uint j = i; j > 0 && stamps[j] < stamps[j - 1]; j--) {
                 int64 ts = stamps[j]; stamps[j] = stamps[j - 1]; stamps[j - 1] = ts;
-                string nm = names[j]; names[j] = names[j - 1]; names[j - 1] = nm;
+                string nm = labels[j]; labels[j] = labels[j - 1]; labels[j - 1] = nm;
             }
         }
 
@@ -529,7 +553,7 @@ namespace Fetch {
             int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
             TimeUtils::UtcYMDHMSFromMs(stamps[i] * 1000, Y, M, D, h, mi, s);
             Json::Value row = Json::Object();
-            row["phase"] = names[i];
+            row["phase"] = labels[i];
             row["year"] = Y;
             row["month"] = M;
             row["day"] = D;
@@ -796,6 +820,65 @@ namespace Fetch {
         return jde;
     }
 
+    // Primary phases of a month from Meeus ch. 49. k is an integer at a new
+    // moon and carries .25 / .5 / .75 for first quarter, full moon and last
+    // quarter. Returns UTC minute timestamps and names sorted ascending.
+    void LocalPhaseList(int year, int month, array<int64> &out times, array<string> &out names) {
+        times.Resize(0);
+        names.Resize(0);
+        if (year < 2000 || month < 1 || month > 12) {
+            Time::Info now = Time::ParseUTC();
+            year  = now.Year;
+            month = now.Month;
+        }
+        int nextYear = year;
+        int nextMonth = month + 1;
+        if (nextMonth > 12) { nextMonth = 1; nextYear++; }
+        double monthStart = double(Helpers::StampFromUTC(year, month, 1, 0, 0, 0));
+        double nextStart  = double(Helpers::StampFromUTC(nextYear, nextMonth, 1, 0, 0, 0));
+
+        // TT runs ahead of UT; a rough Delta-T is enough for a fallback table.
+        double dy = double(year) - 2000.0;
+        double deltaT = year <= 2050 ? 62.92 + 0.32217 * dy + 0.005589 * dy * dy
+                                     : 93.0 + 0.8 * (double(year) - 2050.0);
+
+        // Center the lunation search on the requested month: a December month
+        // is 11 lunations past January, which the old year-start base missed
+        // (so months late in a far year came back with fewer than 4 phases).
+        int base = int(Math::Floor(float((dy + double(month - 1) / 12.0) * 12.3685)));
+        dictionary seen;
+        for (int j = -4; j <= 8; j++) {
+            double k = double(base) + double(j) * 0.25;
+            double stamp = (MeeusPhaseJde(k) - 2440587.5) * 86400.0 - deltaT;
+            if (stamp < monthStart || stamp >= nextStart) continue;
+
+            int64 ms = int64(stamp) * 1000;
+            int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
+            TimeUtils::UtcYMDHMSFromMs(ms, Y, M, D, h, mi, s);
+
+            int t = ((j % 4) + 4) % 4;
+            string phaseName = "new moon";
+            if (t == 1) phaseName = "first quarter";
+            else if (t == 2) phaseName = "full moon";
+            else if (t == 3) phaseName = "last quarter";
+
+            string key = phaseName + "-" + tostring(Y) + "-" + tostring(M) + "-" + tostring(D);
+            if (seen.Exists(key)) continue;
+            seen[key] = true;
+
+            ms = (ms / 60000) * 60000;
+            times.InsertLast(ms);
+            names.InsertLast(phaseName);
+        }
+
+        for (uint i = 1; i < times.Length; i++) {
+            for (uint j = i; j > 0 && times[j] < times[j - 1]; j--) {
+                int64 ts = times[j]; times[j] = times[j - 1]; times[j - 1] = ts;
+                string nm = names[j]; names[j] = names[j - 1]; names[j - 1] = nm;
+            }
+        }
+    }
+
     Json::Value BuildLocalPhaseData(int year, int month) {
         // Never return an empty table for the month the UI asked for: an
         // uninitialised UI state (0/0) resolves to the current UTC month.
@@ -831,42 +914,14 @@ namespace Fetch {
             return payload;
         }
 
-        int nextYear = year;
-        int nextMonth = month + 1;
-        if (nextMonth > 12) { nextMonth = 1; nextYear++; }
-        double monthStart = double(Helpers::StampFromUTC(year, month, 1, 0, 0, 0));
-        double nextStart  = double(Helpers::StampFromUTC(nextYear, nextMonth, 1, 0, 0, 0));
-
-        // TT runs ahead of UT; a rough Delta-T is enough for a fallback table.
-        double dy = double(year) - 2000.0;
-        double deltaT = year <= 2050 ? 62.92 + 0.32217 * dy + 0.005589 * dy * dy
-                                     : 93.0 + 0.8 * (double(year) - 2050.0);
-
-        // Walk the quarter-phase steps around this month and keep the ones
-        // that land inside it. k is an integer at a new moon, +0.25 first
-        // quarter, +0.5 full moon, +0.75 last quarter.
-        int base = int(Math::Floor(float((double(year) - 2000.0) * 12.3685)));
-        dictionary seen;
-        for (int j = -4; j <= 8; j++) {
-            double k = double(base) + double(j) * 0.25;
-            double stamp = (MeeusPhaseJde(k) - 2440587.5) * 86400.0 - deltaT;
-            if (stamp < monthStart || stamp >= nextStart) continue;
-
+        array<int64> times;
+        array<string> names;
+        LocalPhaseList(year, month, times, names);
+        for (uint i = 0; i < times.Length; i++) {
             int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
-            TimeUtils::UtcYMDHMSFromMs(int64(stamp * 1000.0), Y, M, D, h, mi, s);
-
-            int t = ((j % 4) + 4) % 4;
-            string phaseName = "new moon";
-            if (t == 1) phaseName = "first quarter";
-            else if (t == 2) phaseName = "full moon";
-            else if (t == 3) phaseName = "last quarter";
-
-            string key = phaseName + "-" + tostring(Y) + "-" + tostring(M) + "-" + tostring(D);
-            if (seen.Exists(key)) continue;
-            seen[key] = true;
-
+            TimeUtils::UtcYMDHMSFromMs(times[i], Y, M, D, h, mi, s);
             Json::Value row = Json::Object();
-            row["phase"] = phaseName;
+            row["phase"] = names[i];
             row["year"]  = Y;
             row["month"] = M;
             row["day"]   = D;
@@ -901,6 +956,7 @@ namespace Fetch {
 
         int count = 0;
         dictionary days;
+        dictionary titles;
 
         for (uint i = 0; i < events.Length; i++) {
             auto@ ev = events[i];
@@ -911,11 +967,15 @@ namespace Fetch {
             if (Y != year || M != month) continue;
 
             days[tostring(D)] = true;
+            if (ev.title.Length > 0) {
+                titles[ev.title] = true;
+            }
             count++;
         }
 
         return count >= FetchInternal::MIN_MONTH_EVENTS &&
-               int(days.GetKeys().Length) >= FetchInternal::MIN_MONTH_EVENTS;
+               int(days.GetKeys().Length) >= FetchInternal::MIN_MONTH_EVENTS &&
+               int(titles.GetKeys().Length) >= 3;
     }
 
     /*
@@ -1483,6 +1543,19 @@ namespace Fetch {
         array<EventItem@>@ cachedParsed = null;
         bool isFreshCache = GetCachedParsedEvents(url, cachedParsed, true);
 
+        // Only trust a cache entry that really covers the month of this URL.
+        // A poisoned entry (events of another month stored under this key by
+        // an old cross-month response) used to be applied blindly here and
+        // left the calendar empty, because its events are dated another year.
+        int reqYear = 0, reqMonth = 0;
+        ResolveCalendarMonth(reqYear, reqMonth);
+        if (cachedParsed !is null && cachedParsed.Length > 0 &&
+            !EventsCoverMonth(cachedParsed, reqYear, reqMonth)) {
+            g_ParsedCacheEvents.Delete(url);
+            g_ParsedCacheTs.Delete(url);
+            @cachedParsed = null;
+        }
+
         if (cachedParsed !is null && cachedParsed.Length > 0) {
             if (S_EnableDebug) {
                 string cacheType = isFreshCache ? "fresh" : "stale";
@@ -1534,13 +1607,20 @@ namespace Fetch {
         cast<array<uint>@>(g_InFlightRequests[url]).InsertLast(requestID);
 
         int    httpCode = -1;
-        string body     = FetchResponseWithRetries(url, httpCode);
-        if (httpCode == 200) g_DataSource = "USNO";
-
-        // Second source: NASA's published phase table (exact UT, 2001-2100).
+        string body     = "";
         int year = 0, month = 0;
         ResolveCalendarMonth(year, month);
-        if (httpCode != 200 || body.Length == 0) {
+
+        // USNO only serves dates up to 2100. Asking it for 2101+ just burns
+        // the retry backoff before failing, so go straight to the tables.
+        if (year <= 2100) {
+            body = FetchResponseWithRetries(url, httpCode);
+            if (httpCode == 200) g_DataSource = "USNO";
+        }
+
+        // Second source: NASA's published phase table (exact UT, 2001-2100).
+        // Skipped past 2100: the table simply has no rows there.
+        if ((httpCode != 200 || body.Length == 0) && year <= 2100) {
             int tableCode = -1;
             string tableRaw = FetchFallbackOnce(FetchInternal::NASA_PHASES_URL, tableCode);
             if (tableCode == 200) {
@@ -1578,11 +1658,12 @@ namespace Fetch {
             }
         }
 
-        // Fourth source: NASA JPL Horizons ecliptic longitudes, any date.
-        // The phase is derived from the Moon/Sun longitude difference, which
-        // matches NASA's published phases to the minute (unlike the
-        // illuminated-fraction column, whose flat extrema drift by ~20 min).
-        if (httpCode != 200 || body.Length == 0) {
+        // NASA JPL Horizons ecliptic longitudes: last network fallback for
+        // years the published tables do not cover (outside 2101-2500). For
+        // 2101-2500 the local Meeus calculation is faster and closer to the
+        // published times than the 15-minute Horizons sampling, so a table
+        // fetch that fails goes straight to the local table.
+        if ((year < 2101 || year > 2500) && (httpCode != 200 || body.Length == 0)) {
             string moonUrl = BuildNasaUrl(year, month, 301);
             string sunUrl  = BuildNasaUrl(year, month, 10);
             int moonCode = -1;
@@ -1611,8 +1692,14 @@ namespace Fetch {
                                      tostring(year) + "-" + tostring(month));
         }
 
-        // Ignore obsolete responses
-        if (requestID != FetchInternal::g_FetchRequestID) {
+        // Ignore obsolete responses: a newer request superseded this one, or
+        // the player navigated to another month while it was in flight. The
+        // URL check matters because navigating to a month that is already
+        // cached does not start a new fetch, so the request id never changes -
+        // without it the slow response overwrote the visible month and was
+        // cached under a URL it does not belong to.
+        if (requestID != FetchInternal::g_FetchRequestID ||
+            url != GetCurrentCalendarUrl()) {
             _CleanupRequestState(url);
             _FinishFetchState(isInitialFetch);
             _FlushQueuedCalendarFetch();

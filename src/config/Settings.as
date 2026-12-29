@@ -26,11 +26,11 @@ enum EUiScale {
 // Theme for the moon-phase calendar.
 enum ETheme {
     Classic    = 0,   // original blue accents (default)
-    GoalAdvent = 1,   // dark cards, light labels
+    Obsidian   = 1,   // matte carbon shell, light labels
     Galaxy     = 2    // transparent glass, fixed frosted buttons
 }
 
-[Setting category="UI" name="Theme" description="Classic blue / GoalAdvent dark / Galaxy glass. Button colours can be set below."]
+[Setting category="UI" name="Theme" description="Classic blue / Obsidian dark / Galaxy glass. Button colours can be set below."]
 ETheme S_Theme = ETheme::Classic;
 
 /*

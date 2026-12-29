@@ -18,13 +18,18 @@ Source of truth for any agent editing this plugin. The workspace rules in
 
 Order in `src/fetch/Fetch.as` `FetchCoroutine()`:
 
-1. USNO (`aa.usno.navy.mil`) - unreachable from Poland; keep as legacy source.
-2. Open-Meteo - only covers a short window (observed 2026-08-28 .. 2026-12-14).
-3. NASA official phase table `https://eclipse.gsfc.nasa.gov/phase/phases2001.html`
+1. USNO (`aa.usno.navy.mil`) - preferred source again; reachable now.
+2. NASA official phase table `https://eclipse.gsfc.nasa.gov/phase/phases2001.html`
    - preferred exact-UT source for 2001-2100; fixed columns 8/26/44/62
    (New / First Quarter / Full / Last Quarter); no key.
-4. NASA JPL Horizons `QUANTITIES='25'` (`MN_Illu%`) - any date, divide by 100;
-   sampling gives 13-25 min drift versus the table.
+3. AstroPixels (Fred Espenak) `https://astropixels.com/ephemeris/phasescat/phases2101.html`
+   - same fixed-column table for 2101-2200, published in Universal Time.
+4. NASA JPL Horizons quantity 31 (geocentric ecliptic longitude) for BOTH
+   Moon (301) and Sun (10) - any date. Phase timing follows the longitude
+   difference, matching NASA's published phases to the minute. Used for
+   2201+ and as the last network fallback. The old `QUANTITIES='25'`
+   illuminated-fraction column was dropped because its flat extrema drift by
+   ~20 minutes.
 5. Local synodic approximation - last resort.
 
 - The authoritative December 2026 five-phase cache at
@@ -38,10 +43,18 @@ Order in `src/fetch/Fetch.as` `FetchCoroutine()`:
 - `g_DataSource` is shown in the footer as `Source: ...` when
   `S_ShowDataSource` is on. Never show a bare `Updating...` / `Pending Sync...`
   when cached data is already on screen.
+- File caches carry a `version` field (current: 2). `LoadFromFileCache` rejects
+  any cache without it, so caches written by older builds (USNO-derived, wrong
+  times) are ignored automatically. Only persist a cache after the data has
+  been validated against the month.
+- `FetchForCalendarView()` runs on the UI thread. It must never call
+  `FetchFallbackOnce()` (which yields) - keep network sources in the
+  background `FetchCoroutine()` chain only.
 
 ## 3. Themes and calendar grid (`src/ui/UI.as`)
 
-- Three themes in one dropdown, `Classic` (default), `GoalAdvent`, `Galaxy`.
+- Three themes in one dropdown, `Classic` (default), `Obsidian`, `Galaxy`.
+  `Obsidian` is the matte carbon shell shared with Map Search and GoalAdvent 2026.
   Galaxy has NO separate on/off toggle: do not reintroduce `S_GalaxyOn` or
   `S_GlassWindow`. Select it only via `S_Theme`.
 - Galaxy transparency IS customisable with `S_GlassOpacity` and
@@ -118,3 +131,35 @@ Order in `src/fetch/Fetch.as` `FetchCoroutine()`:
   for example `1.2.0 - Accurate Phases, Colour Palette & Notifications`.
 - Iterate with `git commit --amend` + `git push --force-with-lease`; move an
   annotated tag with `git tag -f vX.Y.Z` when the commit changes.
+## 8. Release post format (Discord / announcements)
+
+Every release gets a short announcement in this exact shape: a `##` title with
+the `:rocket:` shortcode, the date in bold, then one `###` section per area
+(each with its emoji shortcode) and a bold lead-in on every bullet. Keep the
+numbers (times, counts) bold.
+
+```markdown
+## :rocket: Release X.Y.Z: Short description
+**Released:** Month D, YYYY
+### :full_moon: Moon Phase Data
+* **Accuracy:** ...
+### :art: UI & UX Improvements
+* **Short feature name:** one sentence.
+### :package: Package
+* **Download:** https://github.com/tomekdot/event-calendar-dev/releases/tag/vX.Y.Z
+```
+
+Example, 1.3.0:
+
+## :rocket: Release 1.3.0: Instant Month Switching & Accurate Offline Phases
+**Released:** December 16, 2026
+### :full_moon: Moon Phase Data
+* **Accuracy:** the local fallback now uses Jean Meeus' phase algorithm (*Astronomical Algorithms*, ch. 49) with per-phase corrections and planetary perturbations, instead of a constant 29.53-day cycle. Verified against the authoritative December 2026 phases to the minute.
+* **Cache:** file caches are version 3 now - old approximate caches are rejected and rebuilt automatically.
+### :art: UI & UX Improvements
+* **Instant month switching:** a month you already visited opens immediately from cache, no network round trip.
+* **No more flash of wrong dates:** while a month has no cache the grid stays empty during sync instead of painting approximate phases that were corrected a second later.
+* **"Loading events..."** only appears when a fetch takes longer than 5 seconds.
+* **About** shows the real plugin version from the metadata, not a hardcoded dev string.
+### :package: Package
+* **Download:** https://github.com/tomekdot/event-calendar-dev/releases/tag/v1.3.0
