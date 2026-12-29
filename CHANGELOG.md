@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## 1.3.1 - 2026-12-29
+
+Fixes the packaged plugin: the 1.3.0 `.op` from the release page failed to compile and its sound file lost its folder, even though the same sources loaded fine from a local plugin folder.
+
+### Fixed
+
+- Removed the debug-only "Run Helpers Tests" setting and its one-shot trigger from the release sources. They called `RunHelpersTests()`, which exists only in `tests/TestHelpers.as`, so a packaged plugin failed with `No matching symbol 'RunHelpersTests'` while a local folder that also contained `tests/` loaded fine.
+- `tools/build-op.ps1` now preserves the repository layout inside the `.op`: `info.toml` stays at the archive root, scripts stay under `src/`, and the notification sound stays at `assets/sounds/moon-notification.wav`. The previous `Compress-Archive` call flattened every script to the root and dropped the `assets/sounds/` path the plugin asks for.
+- `tools/verify-release.ps1` now rejects flattened archives, backslash entry names, test files and missing source or sound entries.
+
+### Build
+
+- CI packages release artifacts without `tests/`.
+
 ## 1.3.0 - 2026-12-16
 
 Switching months is now instant for anything already seen, the grid never shows phases that are corrected a second later, and the offline fallback is computed with a real astronomical algorithm instead of a constant lunar cycle. Old approximate caches are discarded automatically.

@@ -1,6 +1,6 @@
 /*
  * Renders the plugin's menu in the main application menu bar.
- * Provides options to toggle UI windows and run tests.
+ * Provides options to toggle UI windows.
  */
 void RenderMenu() {
     // Only show the entry in the Plugins dropdown when it is NOT already shown on the
@@ -145,16 +145,6 @@ void RenderInterface() {
     if (S_MoonTestSound) {
         S_MoonTestSound = false;
         PlayTestSound();
-    }
-
-    // One-shot trigger for running helpers tests from settings
-    if (S_RunHelpersTests) {
-        S_RunHelpersTests = false;
-        if (S_EnableDebug) {
-            startnew(RunHelpersTests);
-        } else {
-            if (S_EnableNotifications) UI::ShowNotification("Moon Tests", "Helpers tests are disabled. Enable them in the advanced settings.", vec4(0.9, 0.6, 0.1, 1), 5000);
-        }
     }
 }
 

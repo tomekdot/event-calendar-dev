@@ -296,14 +296,6 @@ int S_NotificationDurationSec = 8;
 [Setting category="Advanced" name="Debug Traces" description="Enable debug traces"]
 bool S_EnableDebug = false;
 
-/*
- * One-shot setting: when set to true from the Settings UI, the plugin will
- * start the Helpers tests (if debug is enabled) and then reset this setting
- * back to false automatically.
- */
-[Setting category="Advanced" name="Run Helpers Tests" description="Run internal helpers tests once"]
-bool S_RunHelpersTests = false;
-
 
 // --- Support Settings ---
 

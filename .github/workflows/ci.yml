@@ -37,8 +37,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host "Running tools/build-op.ps1 (includes tests)"
-          .\tools\build-op.ps1 -IncludeTests
+          Write-Host "Running tools/build-op.ps1 (release layout)"
+          .\tools\build-op.ps1
 
       - name: Verify artifact
         shell: pwsh
